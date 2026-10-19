@@ -6,6 +6,29 @@ Marketing versions use **pre-1.0** semver (`0.y.z`) until LaughPlayer is product
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-10-19
+
+### Added
+- Secondary subtitles on the smooth (AVPlayer) path. Pick a second track in Subtitles and it shows at the top of the picture alongside the primary line.
+- Incomplete / progressive tip mid-bar scrub opens a seek-window remux at the click so the playhead lands mid-movie while the full remux cooks.
+
+### Fixed
+- Progressive tip mid-bar scrub no longer soft-lands ~40s and waits on the full remux (felt broken; stacked layout churn crashed DesignLibrary on Tahoe).
+- Compatibility banners defer off the display-cycle layout pass so addSubview during nested layout no longer SIGSEGVs in DesignLibrary.
+- Playback bar no longer uses NSVisualEffectView `.hudWindow` vibrancy (opaque plate instead). That material routed through DesignLibrary during seek-window attach and SIGSEGVed on Tahoe.
+- Ready-to-play after a seek-window attach no longer reorders title chrome or probes dozens of subtitle tracks on the critical path (MainActor soft-lock on Tahoe).
+- Incomplete torrent playback starts on a short tip package (~45s) instead of remuxing the whole downloaded head first, then upgrades to a full remux when the download finishes mid-play — no more stall/mute at the tip end.
+- Tip package end-of-stream while still downloading soft-lands with the still-downloading tip instead of treating the short package as the end of the movie.
+- Incomplete tip packages require audio before attach when the source has an audio track (avoids silent stubs after AAC remux).
+- Progressive tip picture stays smoother while a full remux runs: background remux uses lower QoS / fewer threads, waits until the tip buffer is healthy, and no longer probes the playing tip file with ffmpeg.
+- Oversized AC-3/E-AC-3 MKVs (e.g. Alien Covenant WEB-DL) open via remux tip + AVPlayer instead of soft DirectMpv software blit, which lagged the picture while audio stayed fine.
+- Incomplete tip scrubbing past the short package no longer seeks to the last frame and soft-land-pauses — Play was instantly re-pausing. Seeks clamp inside the tip and Play nudges off the EOS edge.
+- Subtitle tracks keep their real names after remux ("English Forced", "SDH", "French (Canada)") instead of all reading "English". The default pick now skips forced-only tracks.
+- Volume is remembered across quits.
+- Library video thumbnails show a frame from the episode (about 15% in) instead of the studio logo from the first second, so a season no longer looks like eight identical tiles.
+- The playback bar no longer auto-hides while you drag the seek bar, or right after a seek that waits for the remux.
+- Large 4K MKVs with AAC audio play through the hardware path instead of the choppy software fallback.
+
 ## [0.12.0] - 2026-10-10
 
 ### Added

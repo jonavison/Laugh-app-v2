@@ -133,6 +133,58 @@ enum IncompleteMediaProbe {
         return data.allSatisfy { $0 == 0 }
     }
 
+    /// Whether bytes around a timeline fraction look downloaded (seek-window remux gate).
+    /// Samples the target fraction plus small neighbors so a single hole at the exact
+    /// tip doesn't falsely approve a mid-film scrub.
+    static func timelineFractionLooksMaterialized(
+        at url: URL,
+        timeFraction: Double,
+        neighborDelta: Double = 0.01
+    ) -> Bool {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard size >= interiorSampleMinFileBytes else { return true }
+        guard timeFraction.isFinite else { return false }
+        let center = min(0.98, max(0.02, timeFraction))
+        let fractions = [
+            center,
+            min(0.98, center + neighborDelta),
+            max(0.02, center - neighborDelta)
+        ]
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        for fraction in fractions {
+            let offset = UInt64(Double(size) * fraction)
+            guard let sample = readSample(handle: handle, offset: offset, count: interiorSampleBytes) else {
+                return false
+            }
+            if sampleLooksUnmaterialized(sample) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Pure policy for tests.
+    static func timelineFractionLooksMaterialized(
+        timeFraction: Double,
+        hollowFractions: [Double],
+        neighborDelta: Double = 0.01
+    ) -> Bool {
+        guard timeFraction.isFinite else { return false }
+        let center = min(0.98, max(0.02, timeFraction))
+        let samples = [
+            center,
+            min(0.98, center + neighborDelta),
+            max(0.02, center - neighborDelta)
+        ]
+        for sample in samples {
+            for hole in hollowFractions where abs(sample - hole) < neighborDelta * 0.75 {
+                return false
+            }
+        }
+        return true
+    }
+
     /// True when ffmpeg's stderr matches a missing/corrupt container-header failure.
     static func looksLikeIncompleteOrDamaged(ffmpegStderr: String) -> Bool {
         let lowered = ffmpegStderr.lowercased()

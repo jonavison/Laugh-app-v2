@@ -44,6 +44,7 @@ final class SettingsStore {
         static let videoFitMode = "VideoFitMode"
         static let windowAspectPreset = "WindowAspectPreset"
         static let playbackSpeed = "PlaybackSpeed"
+        static let playbackVolume = "PlaybackVolume"
         static let loopPlaybackEnabled = "LoopPlaybackEnabled"
         static let playbackEQPreset = "PlaybackEQPreset"
         static let playbackEQBands = "PlaybackEQBands"
@@ -103,6 +104,17 @@ final class SettingsStore {
         }
         set {
             defaults.set(newValue, forKey: Keys.playbackSpeed)
+        }
+    }
+
+    /// Laugh's own playback volume (0…1), independent of the system output volume.
+    var playbackVolume: Float {
+        get {
+            guard defaults.object(forKey: Keys.playbackVolume) != nil else { return 1.0 }
+            return min(1, max(0, defaults.float(forKey: Keys.playbackVolume)))
+        }
+        set {
+            defaults.set(min(1, max(0, newValue)), forKey: Keys.playbackVolume)
         }
     }
 

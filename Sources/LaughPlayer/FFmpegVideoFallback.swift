@@ -235,6 +235,11 @@ enum FFmpegVideoFallback {
     /// Long enough to cover early playback + short resumes; deep seeks wait for full remux.
     static let audioTranscodePreviewCapSec: Double = 120
 
+    /// Incomplete downloads remux only a short tip package so picture starts in seconds.
+    /// A full contiguous-head remux can take minutes; when the source materializes we upgrade
+    /// to a full remux instead of extending this tip.
+    static let incompleteTipPackageCapSec: Double = 45
+
     private static func progressivePreviewStrategy(for inputURL: URL) -> RemuxStrategy {
         RemuxStrategy(RemuxOpenStrategy.progressive(
             needsAudioTranscode: requiresFragmentedAudioTranscode(for: inputURL)
@@ -732,11 +737,32 @@ enum FFmpegVideoFallback {
     }
 
     private static func markOutputReadyIfValid(_ outputURL: URL, inputURL: URL) {
-        let isPreview = outputURL.lastPathComponent.contains("-preview")
-        if isPreview {
+        let name = outputURL.lastPathComponent
+        let isPreviewOrSeekWindow = name.contains("-preview") || name.contains("-seek-")
+        if isPreviewOrSeekWindow {
             let size = (try? outputURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            // Don't spawn ffmpeg probes on a sparse/incomplete preview — byte presence is enough.
             guard size >= 64 * 1024 else { return }
+
+            // Incomplete tip / seek-window packages are short finished MP4s (not full twins).
+            // Require dense A/V; never apply full-source duration health ratios.
+            if IncompleteMediaProbe.looksLikeIncompleteDownload(at: inputURL) || name.contains("-seek-") {
+                let expectingAudio = sourceHasAudioStreams(for: inputURL)
+                guard remuxOutputHasVideoStream(at: outputURL),
+                      (!expectingAudio || remuxOutputHasAudioStream(at: outputURL)) else {
+                    PlaybackTrace.emit(
+                        "[DEBUG-fallback] incomplete tip/seek not ready (missing A/V) path=\(name)"
+                    )
+                    return
+                }
+                if remuxLooksTooSparseForPlayback(at: outputURL) {
+                    PlaybackTrace.emit(
+                        "[DEBUG-fallback] incomplete tip/seek not ready (sparse fps/payload) path=\(name)"
+                    )
+                    try? FileManager.default.removeItem(at: outputURL)
+                    return
+                }
+            }
+
             _ = onProcessQueue {
                 readyOutputPaths.insert(outputURL.path)
             }
@@ -777,6 +803,12 @@ enum FFmpegVideoFallback {
             )
             return false
         }
+        if sourceTooLargeForRetainedRemux(inputURL) {
+            PlaybackTrace.emit(
+                "[DEBUG-fallback] skip background remux — source over size cap path=\(inputURL.lastPathComponent)"
+            )
+            return false
+        }
         guard let bundled = BundledCodecTools.ffmpegExecutablePath() else { return false }
         let alreadyRunning = onProcessQueue {
             activeBackgroundFullRemux?.outputURL == outputURL && activeBackgroundFullRemux?.process.isRunning == true
@@ -813,14 +845,17 @@ enum FFmpegVideoFallback {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: bundled)
+        // Keep tip / progressive picture smooth: background remux must not starve AVPlayer I/O.
+        process.qualityOfService = .background
         let strategy = fullRemuxStrategy(for: inputURL)
         process.arguments = remuxArguments(
             inputURL: inputURL,
             outputURL: outputURL,
             fragmented: false,
-            strategy: strategy
+            strategy: strategy,
+            limitThreads: true
         )
-        PlaybackTrace.emit("[DEBUG-fallback] background full remux strategy=\(strategy.rawValue) output=\(outputURL.path)")
+        PlaybackTrace.emit("[DEBUG-fallback] background full remux strategy=\(strategy.rawValue) qos=background output=\(outputURL.path)")
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
 
@@ -961,7 +996,8 @@ enum FFmpegVideoFallback {
             let duration = probeSourceDurationSec(for: inputURL)
             return progressiveDurationCapSec(
                 contiguousHeadFraction: head,
-                sourceDurationSec: duration
+                sourceDurationSec: duration,
+                tipPackageCapSec: incompleteTipPackageCapSec
             )
         }
         if requiresFragmentedAudioTranscode(for: inputURL) {
@@ -972,13 +1008,14 @@ enum FFmpegVideoFallback {
 
     /// Pure policy for incomplete progressive caps (testable).
     ///
-    /// Stop before the first hollow slab (`duration × head × 0.70`). A hard 2-minute AAC
-    /// cap left the picture frozen on the last frame while the bar still showed the movie.
-    /// The 120s window is only for a complete file's quick preview while a full remux runs.
+    /// Stop before the first hollow slab (`duration × head × 0.70`), then clamp to a short
+    /// tip package so attach is seconds — not a multi-minute remux of a large head.
+    /// When the download finishes mid-play, full remux upgrade takes over.
     static func progressiveDurationCapSec(
         contiguousHeadFraction head: Double,
         sourceDurationSec: Double?,
-        audioTranscodeCapSec: Double = audioTranscodePreviewCapSec
+        audioTranscodeCapSec: Double = audioTranscodePreviewCapSec,
+        tipPackageCapSec: Double? = nil
     ) -> Double? {
         guard head >= 0.02 else { return nil }
         let headCap: Double
@@ -988,7 +1025,149 @@ enum FFmpegVideoFallback {
         } else {
             headCap = audioTranscodeCapSec
         }
+        if let tipPackageCapSec, tipPackageCapSec.isFinite, tipPackageCapSec > 1 {
+            return min(tipPackageCapSec, headCap)
+        }
         return headCap
+    }
+
+    /// Short remux starting at `startSec` for incomplete deep scrub / mid-bar seek.
+    enum SeekWindowStart: Equatable {
+        case started(URL)
+        case cacheHit(URL)
+        case refusedHollow
+        case failed
+    }
+
+    /// Build a ~tip-length package from an incomplete source at an absolute movie time.
+    /// Refuses when bytes around that timeline fraction look hollow.
+    static func beginSeekWindowRemux(
+        inputURL: URL,
+        startSec: Double,
+        sourceDurationSec: Double,
+        durationSec: Double = incompleteTipPackageCapSec
+    ) -> SeekWindowStart {
+        guard sourceReadyForRemux(inputURL) else { return .failed }
+        guard startSec.isFinite, startSec >= 0, durationSec.isFinite, durationSec > 3 else {
+            return .failed
+        }
+        guard sourceDurationSec.isFinite, sourceDurationSec > 1 else { return .failed }
+        let clampedStart = min(max(0, startSec), max(0, sourceDurationSec - 5))
+        let timeFraction = clampedStart / sourceDurationSec
+        if IncompleteMediaProbe.looksLikeIncompleteDownload(at: inputURL),
+           !IncompleteMediaProbe.timelineFractionLooksMaterialized(at: inputURL, timeFraction: timeFraction) {
+            PlaybackTrace.emit(String(
+                format: "[DEBUG-fallback] refuse seek window — hollow at %.1fs (frac=%.3f) path=%@",
+                clampedStart,
+                timeFraction,
+                inputURL.lastPathComponent
+            ))
+            return .refusedHollow
+        }
+
+        let outputURL = makeSeekWindowOutputURL(for: inputURL, startSec: clampedStart)
+        if FileManager.default.fileExists(atPath: outputURL.path),
+           isOutputReadyForPlayback(at: outputURL),
+           !remuxLooksTooSparseForPlayback(at: outputURL) {
+            PlaybackTrace.emit(
+                "[DEBUG-fallback] reuse seek window path=\(outputURL.lastPathComponent)"
+            )
+            return .cacheHit(outputURL)
+        }
+        try? FileManager.default.removeItem(at: outputURL)
+
+        guard let bundled = BundledCodecTools.ffmpegExecutablePath() else { return .failed }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: bundled)
+        let strategy = progressivePreviewStrategy(for: inputURL)
+        let windowDur = min(durationSec, max(15, sourceDurationSec - clampedStart))
+        process.arguments = remuxArguments(
+            inputURL: inputURL,
+            outputURL: outputURL,
+            fragmented: false,
+            strategy: strategy,
+            maxDurationSec: windowDur,
+            seekStartSec: clampedStart,
+            limitThreads: true
+        )
+        PlaybackTrace.emit(String(
+            format: "[DEBUG-fallback] seek window start=%.1fs dur=%.1fs strategy=%@ out=%@",
+            clampedStart,
+            windowDur,
+            strategy.rawValue,
+            outputURL.path
+        ))
+        process.standardOutput = FileHandle.nullDevice
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        process.terminationHandler = { finished in
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let errText = String(data: errData, encoding: .utf8) ?? ""
+            processQueue.async {
+                activeProcesses.removeAll { $0 === finished }
+                if activeRemux?.process === finished {
+                    activeRemux = nil
+                }
+                let size = (try? outputURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                if finished.terminationStatus == 0,
+                   FileManager.default.fileExists(atPath: outputURL.path) {
+                    markOutputReadyIfValid(outputURL, inputURL: inputURL)
+                    PlaybackTrace.emit(
+                        "[DEBUG-fallback] seek window finished bytes=\(size) output=\(outputURL.path)"
+                    )
+                } else {
+                    let tail = errText.split(separator: "\n").suffix(4).joined(separator: " | ")
+                    PlaybackTrace.emit(
+                        "[DEBUG-fallback] seek window exit=\(finished.terminationStatus) bytes=\(size) err=\(tail)"
+                    )
+                }
+            }
+        }
+
+        // If the same seek-window output is already remuxing, reuse it.
+        let alreadyRunningSame = onProcessQueue { () -> Bool in
+            activeRemux?.outputURL == outputURL && activeRemux?.process.isRunning == true
+        }
+        if alreadyRunningSame {
+            return .started(outputURL)
+        }
+        // Replace a different in-flight remux (tip or other window) so scrub isn't stuck.
+        onProcessQueue {
+            if let running = activeRemux?.process, running.isRunning {
+                running.terminate()
+            }
+            activeRemux = nil
+        }
+
+        do {
+            try process.run()
+            onProcessQueue {
+                activeProcesses.append(process)
+                activeRemux = ActiveRemux(process: process, inputURL: inputURL, outputURL: outputURL)
+            }
+            return .started(outputURL)
+        } catch {
+            PlaybackTrace.emit("[DEBUG-fallback] seek window launch failed: \(error)")
+            return .failed
+        }
+    }
+
+    /// Testable arg shape for seek-window packages (`-ss` before `-i`, capped `-t`).
+    static func seekWindowRemuxArgumentsForTests(
+        inputPath: String,
+        outputPath: String,
+        startSec: Double,
+        durationSec: Double
+    ) -> [String] {
+        remuxArguments(
+            inputURL: URL(fileURLWithPath: inputPath),
+            outputURL: URL(fileURLWithPath: outputPath),
+            fragmented: false,
+            strategy: .progressivePreviewStereo,
+            maxDurationSec: durationSec,
+            seekStartSec: startSec,
+            limitThreads: true
+        )
     }
 
     private static func remuxArguments(
@@ -996,11 +1175,23 @@ enum FFmpegVideoFallback {
         outputURL: URL,
         fragmented: Bool,
         strategy: RemuxStrategy,
-        maxDurationSec: Double? = nil
+        maxDurationSec: Double? = nil,
+        seekStartSec: Double? = nil,
+        limitThreads: Bool = false
     ) -> [String] {
         var args = [
             "-y", "-nostdin",
-            "-strict", "unofficial",
+            "-strict", "unofficial"
+        ]
+        if limitThreads {
+            // Cap decode/mux workers so a background full remux doesn't steal cores from AVPlayer.
+            args += ["-threads", "2"]
+        }
+        // Input seek before `-i` — fast for mid-file seek windows on incomplete sources.
+        if let seekStartSec, seekStartSec.isFinite, seekStartSec > 0.05 {
+            args += ["-ss", String(format: "%.3f", seekStartSec)]
+        }
+        args += [
             "-i", inputURL.path,
             "-map", "0:v:0",
             "-map_chapters", "-1"
@@ -1028,17 +1219,23 @@ enum FFmpegVideoFallback {
         switch strategy {
         case .allAudioWithSubs:
             args += ["-map", "0:s?", "-c:s", "mov_text"]
+            let streams = probeSubtitleStreams(for: inputURL)
+            RemuxSubtitleManifest(sourceStreams: streams, mappedIndices: streams.map(\.subtitleIndex))
+                .write(forPackage: outputURL)
         case .firstAudioWithTextSubs, .progressivePreviewStereo:
             // Incomplete torrents never upgrade to a full remux, so this package is the
             // only caption source. Map every text track (PGS stays excluded).
+            let streams = probeSubtitleStreams(for: inputURL)
             let subIndices = fragmented
-                ? probeProgressiveTextSubtitleStreamIndices(for: inputURL)
-                : probeTextSubtitleStreamIndices(for: inputURL)
+                ? FFmpegProbeParser.progressiveTextSubtitleIndices(from: streams)
+                : streams.filter { FFmpegProbeParser.isTextSubtitleCodec($0.codec) }.map(\.subtitleIndex)
             for subIndex in subIndices {
                 args += ["-map", "0:s:\(subIndex)", "-c:s", "mov_text"]
             }
+            RemuxSubtitleManifest(sourceStreams: streams, mappedIndices: subIndices)
+                .write(forPackage: outputURL)
         default:
-            break
+            RemuxSubtitleManifest(entries: []).write(forPackage: outputURL)
         }
 
         if fragmented {
@@ -1211,6 +1408,11 @@ enum FFmpegVideoFallback {
         makeDerivedOutputURL(for: inputURL, suffix: "-preview")
     }
 
+    private static func makeSeekWindowOutputURL(for inputURL: URL, startSec: Double) -> URL {
+        let rounded = Int((startSec / 5.0).rounded() * 5.0)
+        return makeDerivedOutputURL(for: inputURL, suffix: "-seek-\(rounded)")
+    }
+
     private static func makeDerivedOutputURL(for inputURL: URL, suffix: String) -> URL {
         let tempDir = RemuxCacheEviction.cacheDirectory()
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1243,12 +1445,64 @@ enum FFmpegVideoFallback {
         return indices
     }
 
-    private static func probeProgressiveTextSubtitleStreamIndices(for inputURL: URL) -> [Int] {
-        guard isAvailable() else { return [] }
-        let stderr = runCapturingStderr(arguments: ["-hide_banner", "-i", inputURL.path])
-        return FFmpegProbeParser.progressiveTextSubtitleIndices(
-            from: FFmpegProbeParser.parseSubtitleStreams(from: stderr)
-        )
+    /// Subtitle manifest for a remux package. Packages cached before manifests existed used
+    /// the same deterministic mapping, so it is rebuilt from the source probe.
+    static func subtitleManifest(forPackage packageURL: URL, sourceURL: URL?) -> RemuxSubtitleManifest? {
+        if let manifest = RemuxSubtitleManifest.load(forPackage: packageURL) {
+            return manifest
+        }
+        guard let sourceURL, packageURL.path.contains("/LaughPlayerFallback/") else { return nil }
+        let streams = probeSubtitleStreams(for: sourceURL)
+        let mapped = packageURL.lastPathComponent.contains("-preview-")
+            ? FFmpegProbeParser.progressiveTextSubtitleIndices(from: streams)
+            : streams.filter { FFmpegProbeParser.isTextSubtitleCodec($0.codec) }.map(\.subtitleIndex)
+        return RemuxSubtitleManifest(sourceStreams: streams, mappedIndices: mapped)
+    }
+
+    /// Writes text subtitle stream `subtitleIndex` of `inputURL` to a cached SRT.
+    /// Demux-only pass (no decode), but reads the whole container — call off the main thread.
+    static func extractTextSubtitleSRT(inputURL: URL, subtitleIndex: Int) -> URL? {
+        guard let ffmpeg = BundledCodecTools.ffmpegExecutablePath() else { return nil }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LaughSubtitleExtract", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let identity = (sourceIdentity(for: inputURL) ?? inputURL.path) + "#s\(subtitleIndex)"
+        let hash = SHA256.hash(data: Data(identity.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        let outputURL = directory.appendingPathComponent("\(hash).srt")
+        if let size = try? outputURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
+            return outputURL
+        }
+        let partialURL = directory.appendingPathComponent("\(hash).partial.srt")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: ffmpeg)
+        process.arguments = [
+            "-y", "-nostdin", "-v", "error",
+            "-i", inputURL.path,
+            "-map", "0:s:\(subtitleIndex)",
+            "-c:s", "srt",
+            partialURL.path
+        ]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let size = try? partialURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0 else {
+            try? FileManager.default.removeItem(at: partialURL)
+            return nil
+        }
+        try? FileManager.default.removeItem(at: outputURL)
+        do {
+            try FileManager.default.moveItem(at: partialURL, to: outputURL)
+        } catch {
+            return nil
+        }
+        return outputURL
     }
 
     private static func probeFirstTextSubtitleStreamIndex(for inputURL: URL) -> Int? {

@@ -1,7 +1,9 @@
 import AppKit
 
-/// Frosted playback bar with rounded corners; vibrancy blurs video beneath the bar.
-final class RoundedPlaybackBarView: NSVisualEffectView {
+/// Floating playback / image-tools bar plate.
+/// Plain `NSView` (not `NSVisualEffectView`) — Tahoe routes `.hudWindow` vibrancy through
+/// DesignLibrary/SwiftUI and SIGSEGVs during nested window layout after seek-window attach.
+final class RoundedPlaybackBarView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         MusicStylePlaybackBar.applyChrome(to: self)
@@ -14,6 +16,11 @@ final class RoundedPlaybackBarView: NSVisualEffectView {
     override func layout() {
         super.layout()
         MusicStylePlaybackBar.syncRoundedShape(for: self)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        MusicStylePlaybackBar.refreshPlateFill(for: self)
     }
 }
 
@@ -50,23 +57,32 @@ enum MusicStylePlaybackBar {
         return barBottomInsetLow + (barBottomInsetHigh - barBottomInsetLow) * progress
     }
 
-    static func applyChrome(to bar: NSVisualEffectView) {
-        bar.material = .hudWindow
-        bar.blendingMode = .withinWindow
-        bar.state = .active
-        bar.isEmphasized = false
+    static func applyChrome(to bar: NSView) {
         bar.wantsLayer = true
         bar.layer?.cornerRadius = barCornerRadius
         bar.layer?.masksToBounds = true
-        bar.layer?.backgroundColor = nil
         bar.layer?.borderWidth = 0
         bar.layer?.shadowColor = NSColor.black.cgColor
         bar.layer?.shadowOpacity = 0.22
         bar.layer?.shadowRadius = 14
         bar.layer?.shadowOffset = CGSize(width: 0, height: -3)
+        refreshPlateFill(for: bar)
+        syncRoundedShape(for: bar)
     }
 
-    static func syncRoundedShape(for bar: NSVisualEffectView) {
+    /// Opaque plate approximating former `.hudWindow` frosted bar without DesignLibrary vibrancy.
+    static func refreshPlateFill(for bar: NSView) {
+        var fill = NSColor.controlBackgroundColor.withAlphaComponent(0.92)
+        bar.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = bar.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            fill = isDark
+                ? NSColor(calibratedWhite: 0.14, alpha: 0.88)
+                : NSColor(calibratedWhite: 0.96, alpha: 0.92)
+        }
+        bar.layer?.backgroundColor = fill.cgColor
+    }
+
+    static func syncRoundedShape(for bar: NSView) {
         guard let layer = bar.layer else { return }
         let radius = barCornerRadius
         layer.cornerRadius = radius

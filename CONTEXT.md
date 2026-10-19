@@ -229,7 +229,7 @@ Tool roadmap (waves, ease, section map): `docs/image-studio-develop-roadmap.md`.
 
 ## CompatibilityRemux
 
-`CompatibilityRemux` is an **AlternateDecoder** step that produces a temporary MP4 the **SystemDecodeStack** can open, preferring stream copy without re-encoding video. Embedded **text** subtitles (for example SRT in MKV) are muxed as `mov_text` so **NativePlaybackEngine** can expose them via `.legible`. Sidecar **.srt** / **.vtt** files play via the native subtitle overlay; ASS/SSA and bitmap (PGS) subs are not offered as a DirectMpv opt-in because **DirectMpv** picture currently blacks out on this macOS.
+`CompatibilityRemux` is an **AlternateDecoder** step that produces a temporary MP4 the **SystemDecodeStack** can open, preferring stream copy without re-encoding video. Embedded **text** subtitles (for example SRT in MKV) are muxed as `mov_text` so **NativePlaybackEngine** can expose them via `.legible`. Sidecar **.srt** / **.vtt** files play via the native subtitle overlay; ASS/SSA and bitmap (PGS) subs are not offered as a DirectMpv opt-in because **DirectMpv** picture currently blacks out on this macOS. Incomplete (still-downloading) sources play a short tip package of the contiguous head, then upgrade to a full remux when the file materializes mid-session.
 
 ## AlternateDecoder
 
@@ -341,7 +341,7 @@ Tool roadmap (waves, ease, section map): `docs/image-studio-develop-roadmap.md`.
 
 ## SubtitlesSettings
 
-`SubtitlesSettings` is the right-settings **Subtitles** tab: **PrimarySubtitleTrack** picker, **ExternalSubtitleFile** load (.srt / .vtt on native), delay (−5s to +5s), vertical position, scale, and **SubtitleAppearance**. Sidecar discovery stays automatic — matches appear in **SubtitleTrackPicker**. **SecondarySubtitleTrack** is not shown in Tracks while DirectMpv picture is unavailable. There is no user-facing **ExtendedPlaybackForSubtitles** switch.
+`SubtitlesSettings` is the right-settings **Subtitles** tab: **PrimarySubtitleTrack** picker, **ExternalSubtitleFile** load (.srt / .vtt on native), delay (−5s to +5s), vertical position, scale, and **SubtitleAppearance**. Sidecar discovery stays automatic — matches appear in **SubtitleTrackPicker**. Tracks lists **PrimarySubtitleTrack** and **SecondarySubtitleTrack** pickers. There is no user-facing **ExtendedPlaybackForSubtitles** switch.
 
 ## SubtitleTrackPicker
 
@@ -349,11 +349,13 @@ Tool roadmap (waves, ease, section map): `docs/image-studio-develop-roadmap.md`.
 
 ## SubtitleTrackSwitch
 
-`SubtitleTrackSwitch` is enabling or changing primary/secondary subtitle streams via the on/off toggles and pickers. Playhead and play/pause state must be preserved. On **DirectMpv**, uses `sid` / `secondary-sid`; on **NativePlaybackEngine**, primary uses `AVMediaSelection` for legible tracks.
+`SubtitleTrackSwitch` is enabling or changing primary/secondary subtitle streams via the on/off toggles and pickers. Playhead and play/pause state must be preserved. On **DirectMpv**, uses `sid` / `secondary-sid`; on **NativePlaybackEngine**, primary uses `AVMediaSelection` for legible tracks and secondary is a sidecar extracted from the source.
 
 ## SecondarySubtitleTrack
 
-`SecondarySubtitleTrack` is a second simultaneous subtitle stream (mpv `secondary-sid`). Requires **DirectMpv** and a file or external load that exposes multiple subtitle tracks.
+`SecondarySubtitleTrack` is a second simultaneous subtitle stream, drawn at the top of the picture. On **DirectMpv** it is mpv `secondary-sid`. On **NativePlaybackEngine** (AVPlayer shows one legible option at a time), the chosen text track is extracted from the source to SRT and drawn by a second overlay; native SRT/VTT sidecars load directly. Bitmap tracks (PGS) cannot be secondary on the native path.
+
+`RemuxSubtitleManifest` is the JSON beside a **CompatibilityRemux** package listing each carried subtitle stream's source index, language, and title in package order. AVFoundation drops `mov_text` titles, so the manifest restores labels like "English Forced" or "SDH" and tells secondary extraction which source stream to read.
 
 ## ExternalSubtitleFile
 

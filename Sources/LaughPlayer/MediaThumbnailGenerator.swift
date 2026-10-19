@@ -8,18 +8,20 @@ import ImageIO
 /// ImageIO for stills + RAW embedded JPEGs (never CIRAW — demosaic starves the UI).
 enum MediaThumbnailGenerator {
     private static let memoryCache = NSCache<NSString, NSImage>()
-    /// V6: ImageIO+letterbox-crop for RAW; drop V5 CIRAW-corrupt / hung thumbs.
-    private static let diskFolderName = "LaughPlayerThumbnailsV6"
+    /// V7: video frames from ~15% in (V6 took 1s — studio logos on every episode).
+    private static let diskFolderName = "LaughPlayerThumbnailsV7"
     private static let legacyDiskFolderName = "LaughPlayerThumbnails"
     private static let legacyV2DiskFolderName = "LaughPlayerThumbnailsV2"
     private static let legacyV3DiskFolderName = "LaughPlayerThumbnailsV3"
     private static let legacyV4DiskFolderName = "LaughPlayerThumbnailsV4"
     private static let legacyV5DiskFolderName = "LaughPlayerThumbnailsV5"
+    private static let legacyV6DiskFolderName = "LaughPlayerThumbnailsV6"
     private static let legacyCleanupDefaultsKey = "LaughPlayerThumbnailsV1Cleared"
     private static let legacyV2CleanupDefaultsKey = "LaughPlayerThumbnailsV2Cleared"
     private static let legacyV3CleanupDefaultsKey = "LaughPlayerThumbnailsV3Cleared"
     private static let legacyV4CleanupDefaultsKey = "LaughPlayerThumbnailsV4Cleared"
     private static let legacyV5CleanupDefaultsKey = "LaughPlayerThumbnailsV5Cleared"
+    private static let legacyV6CleanupDefaultsKey = "LaughPlayerThumbnailsV6Cleared"
 
     /// Minimum decode cap so Gallery @2x (~320pt tiles) stays sharp even when asked for a small maxSide.
     private static let minimumImagePixelCap: CGFloat = 960
@@ -94,7 +96,8 @@ enum MediaThumbnailGenerator {
             (legacyV2CleanupDefaultsKey, legacyV2DiskFolderName),
             (legacyV3CleanupDefaultsKey, legacyV3DiskFolderName),
             (legacyV4CleanupDefaultsKey, legacyV4DiskFolderName),
-            (legacyV5CleanupDefaultsKey, legacyV5DiskFolderName)
+            (legacyV5CleanupDefaultsKey, legacyV5DiskFolderName),
+            (legacyV6CleanupDefaultsKey, legacyV6DiskFolderName)
         ]
         for entry in legacyFolders where !defaults.bool(forKey: entry.key) {
             let url = base.appendingPathComponent(entry.folder, isDirectory: true)
@@ -328,12 +331,23 @@ enum MediaThumbnailGenerator {
         return nil
     }
 
+    /// Poster frame: past studio logos and cold-open black, early enough not to spoil much.
+    static func representativeFrameSeconds(durationSec: Double?) -> Double {
+        guard let durationSec, durationSec.isFinite, durationSec > 4 else { return 1 }
+        return min(durationSec * 0.15, 300)
+    }
+
     private static func avFoundationThumbnail(for url: URL) -> NSImage? {
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 640, height: 640)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+        let duration = CMTimeGetSeconds(asset.duration)
+        let poster = representativeFrameSeconds(durationSec: duration)
         let times: [CMTime] = [
+            CMTime(seconds: poster, preferredTimescale: 600),
             CMTime(seconds: 1.0, preferredTimescale: 600),
             CMTime(seconds: 0.5, preferredTimescale: 600),
             .zero
@@ -358,8 +372,9 @@ enum MediaThumbnailGenerator {
         let output = tempDir.appendingPathComponent("\(UUID().uuidString).jpg")
         defer { try? FileManager.default.removeItem(at: output) }
 
-        // Seek before input for speed; retry at 0s if the file is very short.
-        let seekPoints = ["1", "0"]
+        // Seek before input for speed; retry early if the poster time is past a short file's end.
+        let poster = representativeFrameSeconds(durationSec: ffmpegDurationSec(for: url, ffmpeg: ffmpeg))
+        let seekPoints = [String(format: "%.1f", poster), "1", "0"]
         for seek in seekPoints {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: ffmpeg)
@@ -392,6 +407,23 @@ enum MediaThumbnailGenerator {
             return image
         }
         return nil
+    }
+
+    private static func ffmpegDurationSec(for url: URL, ffmpeg: String) -> Double? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: ffmpeg)
+        process.arguments = ["-hide_banner", "-i", url.path]
+        let stderr = Pipe()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = stderr
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let data = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return FFmpegProbeParser.parse(String(decoding: data, as: UTF8.self)).durationSec
     }
 
     // MARK: - Cache

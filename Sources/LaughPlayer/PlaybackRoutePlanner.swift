@@ -133,15 +133,16 @@ enum PlaybackRoutePlanner {
         }
 
         // AC-3/E-AC-3: prefer CompatibilityRemux + AVPlayer for watch quality.
-        // DirectMpv software blit (CPU present) looks soft / low-FPS on 1080p HEVC — only use
-        // it when remux is unavailable or the source is too large to retain a remux twin.
-        // Progressive preview is capped (see FFmpegVideoFallback.audioTranscodePreviewCapSec)
-        // so open need not blank-wait on a full remux.
+        // DirectMpv software blit (CPU present) looks soft / low-FPS — only when remux is gone.
+        // Progressive tip packages cover open even for oversized + AC-3 (Alien Covenant WEB-DL);
+        // RemuxCacheEviction already refuses retaining >4 GiB full remux twins.
+        // Never force soft mpv just because the source is large — that is the laggy-picture path.
 
-        // Huge sources must not get a retained full remux twin (budget / disk). Prefer mpv.
+        // Huge source + remux unavailable → DirectMpv is the only picture path left.
         if RemuxCacheEviction.sourceTooLargeForRetainedRemux(byteCount: inputs.sourceBytes),
            mpvAvailable,
-           inputs.presentCapable {
+           inputs.presentCapable,
+           !remuxAvailable {
             return .directMpv(reason: "source.oversized")
         }
 
@@ -187,6 +188,12 @@ enum PlaybackRoutePlanner {
         }
 
         return .nativeAVFoundation
+    }
+
+    /// Audio AVFoundation plays straight from an MP4 stream copy (no fragmented transcode).
+    static func audioStreamCopiesIntoMP4(_ audioCodec: String?) -> Bool {
+        guard let audioCodec else { return false }
+        return ["aac", "mp3", "alac"].contains(audioCodec.lowercased())
     }
 
     private static func normalizeFourCC(_ tag: String) -> String {

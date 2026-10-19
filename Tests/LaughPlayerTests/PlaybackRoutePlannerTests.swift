@@ -42,18 +42,62 @@ final class PlaybackRoutePlannerTests: XCTestCase {
         XCTAssertEqual(route, .compatibilityRemux(reason: "container.mkv"))
     }
 
-    func testOversizedSourcePrefersDirectMpvWhenPresentCapable() {
+    func testOversizedSourceNeedingAudioTranscodeUsesRemuxTipNotSoftMpv() {
+        // Alien Covenant-class WEB-DL: >4 GiB + AC-3. Soft DirectMpv lags the picture;
+        // remux tip + AVPlayer is the watch path (full twin still not retained).
         let route = PlaybackRoutePlanner.route(from: .init(
             pathExtension: "mkv",
             mpvAvailable: true,
             remuxAvailable: true,
             videoCodecTag: "h264",
             hasSidecars: false,
-            audioCodec: "aac",
+            audioCodec: "eac3",
+            sourceBytes: RemuxCacheEviction.maxFullRemuxRetainBytes + 1,
+            presentCapable: true
+        ))
+        XCTAssertEqual(route, .compatibilityRemux(reason: "container.mkv"))
+    }
+
+    func testOversizedSourceWithUnknownAudioUsesRemuxWhenAvailable() {
+        let route = PlaybackRoutePlanner.route(from: .init(
+            pathExtension: "mkv",
+            mpvAvailable: true,
+            remuxAvailable: true,
+            videoCodecTag: nil,
+            hasSidecars: false,
+            audioCodec: nil,
+            sourceBytes: RemuxCacheEviction.maxFullRemuxRetainBytes + 1,
+            presentCapable: true
+        ))
+        XCTAssertEqual(route, .compatibilityRemux(reason: "container.mkv"))
+    }
+
+    func testOversizedWithoutRemuxFallsBackToDirectMpv() {
+        let route = PlaybackRoutePlanner.route(from: .init(
+            pathExtension: "mkv",
+            mpvAvailable: true,
+            remuxAvailable: false,
+            videoCodecTag: "h264",
+            hasSidecars: false,
+            audioCodec: "ac3",
             sourceBytes: RemuxCacheEviction.maxFullRemuxRetainBytes + 1,
             presentCapable: true
         ))
         XCTAssertEqual(route, .directMpv(reason: "source.oversized"))
+    }
+
+    func testOversized4KMKVWithAACUsesRemuxForHardwarePlayback() {
+        let route = PlaybackRoutePlanner.route(from: .init(
+            pathExtension: "mkv",
+            mpvAvailable: true,
+            remuxAvailable: true,
+            videoCodecTag: nil,
+            hasSidecars: false,
+            audioCodec: "aac",
+            sourceBytes: 5_175_510_794,
+            presentCapable: true
+        ))
+        XCTAssertEqual(route, .compatibilityRemux(reason: "container.mkv"))
     }
 
     func testMKVWithoutMpvUsesRemux() {

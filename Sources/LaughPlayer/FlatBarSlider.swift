@@ -119,7 +119,13 @@ final class FlatBarSliderCell: NSSliderCell {
     var isPreparing = false
     /// 0…1 — position of the preparing segment along the track.
     var preparingPhase: CGFloat = 0
+    /// 0…1 — start of the tip / seek-window wash on a full-duration bar. `nil` = 0.
+    var availableStartFraction: CGFloat?
+    /// 0…1 — end of the tip / seek-window wash. `nil` = no overlay.
+    var availableFraction: CGFloat?
     private var isDraggingKnob = false
+    /// Fires true when a click/drag begins on the slider and false when the mouse is released.
+    var onTrackingChanged: ((Bool) -> Void)?
 
     var usesSemanticTrack: Bool { semanticTrack != nil }
 
@@ -205,11 +211,41 @@ final class FlatBarSliderCell: NSSliderCell {
         let track = trackPath(for: bar)
         unfilledColor.setFill()
         track.fill()
+
+        // Tip / seek-window wash on the full movie timeline (may start mid-bar).
+        let availStart = min(1, max(0, availableStartFraction ?? 0))
+        let availEnd = availableFraction.map { min(1, max(0, $0)) }
+        if let end = availEnd, end > availStart + 0.000_5 {
+            let x0 = bar.minX + bar.width * availStart
+            let availableWidth = max(1, bar.width * (end - availStart))
+            let availableBar = NSRect(
+                x: x0,
+                y: bar.minY,
+                width: availableWidth,
+                height: bar.height
+            )
+            let appearance = controlView?.effectiveAppearance ?? NSApp.effectiveAppearance
+            LaughTheme.chromeActiveFill(appearance: appearance).setFill()
+            trackPath(for: availableBar).fill()
+        }
+
         guard progress > 0 else { return }
-        let fillWidth = max(trackHeight, bar.width * progress)
-        let fillBar = NSRect(x: bar.minX, y: bar.minY, width: fillWidth, height: bar.height)
-        filledColor.setFill()
-        trackPath(for: fillBar).fill()
+        // Absolute playhead fill; when a window wash exists, paint only inside that span
+        // so mid-film windows don't fake "watched from 0".
+        if let end = availEnd, end > availStart + 0.000_5 {
+            let playEnd = min(max(progress, availStart), end)
+            guard playEnd > availStart + 0.000_5 else { return }
+            let x0 = bar.minX + bar.width * availStart
+            let fillWidth = max(1, bar.width * (playEnd - availStart))
+            let fillBar = NSRect(x: x0, y: bar.minY, width: fillWidth, height: bar.height)
+            filledColor.setFill()
+            trackPath(for: fillBar).fill()
+        } else {
+            let fillWidth = max(1, bar.width * progress)
+            let fillBar = NSRect(x: bar.minX, y: bar.minY, width: fillWidth, height: bar.height)
+            filledColor.setFill()
+            trackPath(for: fillBar).fill()
+        }
     }
 
     override func drawKnob(_ knobRect: NSRect) {
@@ -297,6 +333,7 @@ final class FlatBarSliderCell: NSSliderCell {
 
         isDraggingKnob = true
         controlView.needsDisplay = true
+        onTrackingChanged?(true)
         return super.startTracking(at: startPoint, in: controlView)
     }
 
@@ -309,6 +346,7 @@ final class FlatBarSliderCell: NSSliderCell {
         isDraggingKnob = false
         controlView.needsDisplay = true
         super.stopTracking(last: lastPoint, current: stopPoint, in: controlView, mouseIsUp: flag)
+        onTrackingChanged?(false)
     }
 
     override func knobRect(flipped: Bool) -> NSRect {

@@ -114,6 +114,7 @@ enum RemuxCacheEviction {
             if protected.contains(path) { return }
             do {
                 try fileManager.removeItem(at: entry.url)
+                RemuxSubtitleManifest.removeIfPresent(forPackage: entry.url, fileManager: fileManager)
                 total -= entry.byteCount
                 deletedBytes += entry.byteCount
                 deletedCount += 1

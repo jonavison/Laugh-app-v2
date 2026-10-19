@@ -343,4 +343,12 @@ final class MediaThumbnailGeneratorTests: XCTestCase {
         )
         return pixel[3]
     }
+
+    func testVideoPosterFrameSkipsOpeningLogos() {
+        XCTAssertEqual(MediaThumbnailGenerator.representativeFrameSeconds(durationSec: 3_960), 300)
+        XCTAssertEqual(MediaThumbnailGenerator.representativeFrameSeconds(durationSec: 600), 90, accuracy: 0.001)
+        XCTAssertEqual(MediaThumbnailGenerator.representativeFrameSeconds(durationSec: 3), 1)
+        XCTAssertEqual(MediaThumbnailGenerator.representativeFrameSeconds(durationSec: nil), 1)
+        XCTAssertEqual(MediaThumbnailGenerator.representativeFrameSeconds(durationSec: .nan), 1)
+    }
 }

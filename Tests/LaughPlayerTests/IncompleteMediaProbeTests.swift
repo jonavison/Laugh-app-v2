@@ -161,4 +161,68 @@ final class IncompleteMediaProbeTests: XCTestCase {
         let notice = PlaybackErrorFormatter.remuxFailedNotice(for: url)
         XCTAssertEqual(notice.kind, .remuxFailed)
     }
+
+    func testTimelineFractionMaterializedPolicy() {
+        XCTAssertTrue(
+            IncompleteMediaProbe.timelineFractionLooksMaterialized(
+                timeFraction: 0.50,
+                hollowFractions: [0.10]
+            )
+        )
+        XCTAssertFalse(
+            IncompleteMediaProbe.timelineFractionLooksMaterialized(
+                timeFraction: 0.50,
+                hollowFractions: [0.50]
+            )
+        )
+        XCTAssertFalse(
+            IncompleteMediaProbe.timelineFractionLooksMaterialized(
+                timeFraction: 0.50,
+                hollowFractions: [0.505]
+            )
+        )
+    }
+
+    func testTimelineFractionLooksMaterializedOnDenseFile() throws {
+        let url = tempDir.appendingPathComponent("dense-seek.mkv")
+        var data = Data(repeating: 0x3C, count: 4 * 1024 * 1024)
+        data.replaceSubrange(0..<4, with: Data([0x1A, 0x45, 0xDF, 0xA3]))
+        try data.write(to: url)
+        XCTAssertTrue(
+            IncompleteMediaProbe.timelineFractionLooksMaterialized(at: url, timeFraction: 0.5)
+        )
+    }
+
+    func testTimelineFractionRejectsHollowMidpoint() throws {
+        let url = tempDir.appendingPathComponent("hollow-mid.mkv")
+        let size = 8 * 1024 * 1024
+        var data = Data(repeating: 0x5A, count: size)
+        data.replaceSubrange(0..<4, with: Data([0x1A, 0x45, 0xDF, 0xA3]))
+        let holeStart = size / 2
+        data.replaceSubrange(holeStart..<(holeStart + 256 * 1024), with: Data(repeating: 0, count: 256 * 1024))
+        try data.write(to: url)
+        XCTAssertFalse(
+            IncompleteMediaProbe.timelineFractionLooksMaterialized(at: url, timeFraction: 0.5)
+        )
+    }
+
+    func testSeekWindowRemuxArgumentsIncludeInputSeekAndDuration() {
+        let args = FFmpegVideoFallback.seekWindowRemuxArgumentsForTests(
+            inputPath: "/tmp/in.mkv",
+            outputPath: "/tmp/out.mp4",
+            startSec: 600,
+            durationSec: 45
+        )
+        XCTAssertTrue(args.contains("-ss"))
+        if let ssIdx = args.firstIndex(of: "-ss"), let iIdx = args.firstIndex(of: "-i") {
+            XCTAssertLessThan(ssIdx, iIdx, "-ss must precede -i for input seek")
+            XCTAssertEqual(args[ssIdx + 1], "600.000")
+        } else {
+            XCTFail("missing -ss or -i")
+        }
+        XCTAssertTrue(args.contains("-t"))
+        if let tIdx = args.firstIndex(of: "-t") {
+            XCTAssertEqual(args[tIdx + 1], "45.000")
+        }
+    }
 }

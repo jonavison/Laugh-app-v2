@@ -1,7 +1,8 @@
 import AppKit
 
 /// Floating bottom chrome for **ImageSlideshow** (prev / play-pause / next / interval / exit).
-final class ImageSlideshowControlsView: NSVisualEffectView {
+/// Plain `NSView` plate — same Tahoe DesignLibrary rule as `RoundedPlaybackBarView`.
+final class ImageSlideshowControlsView: NSView {
     var onPrevious: (() -> Void)?
     var onTogglePlayPause: (() -> Void)?
     var onNext: (() -> Void)?
@@ -111,6 +112,11 @@ final class ImageSlideshowControlsView: NSVisualEffectView {
     override func layout() {
         super.layout()
         MusicStylePlaybackBar.syncRoundedShape(for: self)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        MusicStylePlaybackBar.refreshPlateFill(for: self)
     }
 
     /// When faded out, pass clicks through so ←/→ browsing isn’t blocked by an invisible bar.

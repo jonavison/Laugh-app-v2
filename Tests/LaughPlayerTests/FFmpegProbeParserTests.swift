@@ -88,7 +88,7 @@ final class FFmpegProbeParserTests: XCTestCase {
     }
 
     func testIncompleteEAC3ProgressiveCapUsesContiguousHead() {
-        // Same safe head as stream-copy. A 120s AAC cap froze the picture at 2:00.
+        // Without tip ceiling, head policy is duration × head × 0.70.
         let cap = FFmpegVideoFallback.progressiveDurationCapSec(
             contiguousHeadFraction: 0.42,
             sourceDurationSec: 8700
@@ -105,11 +105,31 @@ final class FFmpegProbeParserTests: XCTestCase {
         XCTAssertEqual(cap ?? -1, 8700 * 0.42 * 0.70, accuracy: 1)
     }
 
+    func testIncompleteTipPackageCeilingClampsLongHead() {
+        let cap = FFmpegVideoFallback.progressiveDurationCapSec(
+            contiguousHeadFraction: 0.42,
+            sourceDurationSec: 8700,
+            tipPackageCapSec: FFmpegVideoFallback.incompleteTipPackageCapSec
+        )
+        XCTAssertEqual(cap ?? -1, 45, accuracy: 0.01)
+    }
+
+    func testIncompleteTipPackageCeilingKeepsShortHead() {
+        // 60s movie × 0.10 × 0.70 = 4.2 → max(15, 4.2) = 15 < 45 tip.
+        let cap = FFmpegVideoFallback.progressiveDurationCapSec(
+            contiguousHeadFraction: 0.10,
+            sourceDurationSec: 60,
+            tipPackageCapSec: FFmpegVideoFallback.incompleteTipPackageCapSec
+        )
+        XCTAssertEqual(cap ?? -1, 15, accuracy: 0.01)
+    }
+
     func testIncompleteProgressiveCapNilWhenNoContiguousHead() {
         XCTAssertNil(
             FFmpegVideoFallback.progressiveDurationCapSec(
                 contiguousHeadFraction: 0.01,
-                sourceDurationSec: 8700
+                sourceDurationSec: 8700,
+                tipPackageCapSec: FFmpegVideoFallback.incompleteTipPackageCapSec
             )
         )
     }

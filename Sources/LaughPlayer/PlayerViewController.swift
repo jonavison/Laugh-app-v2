@@ -148,6 +148,11 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     private var cachedDiscoveredCompanions: [DiscoveredCompanionSubtitle] = []
     private let subtitlesTabView = ImmersivePanelStackView()
     private let nativeSubtitleOverlay = NativeSubtitleOverlay()
+    private let nativeSecondarySubtitleOverlay = NativeSubtitleOverlay(anchorsToTop: true)
+    /// Source subtitle streams behind the playing remux package (titles + extract indices).
+    private var nativeSubtitleManifest: (packagePath: String, manifest: RemuxSubtitleManifest?)?
+    private var nativeSecondaryTrack: SubtitleTrackInfo?
+    private var nativeSecondaryLoadGeneration = 0
     private let playbackSubtitleToggle = PlaybackSubtitleToggleButton()
     private let imageTabView = ImmersivePanelStackView()
     private let imageFitTabView = ImmersivePanelStackView()
@@ -268,6 +273,11 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     private var imageCarouselUserHidden = false
     private var activeMediaKind: ActiveMediaKind = .empty
     private let seekSlider = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
+    /// Mouse is down on the seek bar. Dragging sends no `mouseMoved`, so chrome must stay pinned.
+    private var seekSliderTracking = false
+    /// `LAUGH_SCENE` chrome=show: keep the bars up for a screenshot.
+    private var marketingChromePinned = false
+    private var lastSeekSliderInteractionAt: CFAbsoluteTime = 0
     private let volumeCluster = NSStackView()
     private let volumeMuteButton = ChromeHoverButton()
     private let volumeSlider = NSSlider(value: 1, minValue: 0, maxValue: 1, target: nil, action: nil)
@@ -396,14 +406,27 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     private var activePreviewFullTargetURL: URL?
     private var activePreviewSourceDurationSec: Double?
     private var activePlayableDurationSec: Double = 0
+    /// Absolute movie time at local t=0 of the current tip / seek-window package.
+    private var activeSeekWindowStartSec: Double = 0
     /// Capped incomplete preview is a finished package. Re-opening it at an fMP4 chunk
     /// boundary restarts playback and crashes Tahoe inside nested layout.
     private var activePreviewRefusesExtend = false
     private var progressiveExtendInProgress = false
     private var lastProgressiveExtendWallTime: CFAbsoluteTime = 0
     private var progressiveExtentMonitorToken: Int = 0
+    /// Cancels incomplete→complete full-remux upgrade polling when preview state clears.
+    private var incompleteDownloadWatchToken: Int = 0
     /// Cancels in-flight “wait for remux then seek” work when the user scrubs again.
     private var progressiveSeekToken: Int = 0
+    /// Tip-transport / smoothness harnesses run once per open generation (not on seek-window attach).
+    private var tipTransportHarnessRunGeneration: Int = -1
+    private var smoothnessHarnessRunGeneration: Int = -1
+    /// Absolute target of the in-flight incomplete seek-window remux (debounce storms).
+    private var incompleteSeekWindowInFlightTargetSec: Double?
+    /// Latest absolute scrub while a seek-window remux is already flying (apply when free).
+    private var incompleteSeekWindowPendingTargetSec: Double?
+    /// Invalidates deferred banner mutations so hide/show never race into a layout pass.
+    private var compatibilityFailureShowGeneration: Int = 0
     /// One ffmpeg probe per playable remux path — detects sparse incomplete remux freezes.
     private var sparseRemuxFreezeCheckedPath: String?
     /// Avoid re-tipping bitmap-only subs on every subtitle refresh for the same source.
@@ -418,7 +441,9 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     private var lastLikelyToKeepUp: Bool?
     private var lastBufferEmpty: Bool?
     private var lastBufferFull: Bool?
-    private var desiredPlaybackVolume: Float = 1.0
+    private var desiredPlaybackVolume: Float = SettingsStore.shared.playbackVolume {
+        didSet { SettingsStore.shared.playbackVolume = desiredPlaybackVolume }
+    }
     private var isUserVolumeMuted = false
     private var volumeLevelBeforeUserMute: Float = 1.0
     private var volumeRampToken: Int = 0
@@ -522,6 +547,7 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         playerSurfaceView.videoGravity = .resizeAspect
         playerSurfaceView.translatesAutoresizingMaskIntoConstraints = false
         nativeSubtitleOverlay.install(in: playerSurfaceView)
+        nativeSecondarySubtitleOverlay.install(in: playerSurfaceView)
         installBitmapOverlayBlitViewIfNeeded()
         playerSurfaceView.onMpvLayoutChanged = { [weak self] in
             guard let self, self.mpvBackendActive else { return }
@@ -1649,8 +1675,27 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         updateSeekBarPreparingState()
         syncPlaybackBarVisibilityForCurrentState()
         flushPendingWindowAspectIfReady()
-        if usesImmersiveChrome, !immersiveChromePinnedVisible {
-            resetImmersiveChromeAfterMediaChange()
+        guard usesImmersiveChrome, !immersiveChromePinnedVisible else { return }
+        // Keep the transport bar up after a seek-window prepare — but never call
+        // noteImmersiveChromePointerActivity / setImmersiveChromeVisible here.
+        // Ready-to-play runs during a display-cycle flush; reordering the title strip
+        // soft-locks MainActor on Tahoe (and previously SIGSEGVed DesignLibrary).
+        if CFAbsoluteTimeGetCurrent() - lastSeekSliderInteractionAt < 4 {
+            immersiveChromeVisible = true
+            applyPlaybackBarVisible(true, animated: false)
+            immersiveChromeHideWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.immersiveChromeHideWorkItem = nil
+                guard !self.immersiveChromePinnedVisible else { return }
+                self.immersiveChromeVisible = false
+                self.applyPlaybackBarVisible(false, animated: false)
+            }
+            immersiveChromeHideWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + ImmersiveWindowChrome.hideDelay, execute: work)
+        } else {
+            immersiveChromeVisible = false
+            applyPlaybackBarVisible(false, animated: false)
         }
     }
 
@@ -1669,6 +1714,7 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         mpvPlaybackStarted = false
         activeSession = nil
         nativeSubtitleOverlay.setSuppressedForAlternateBackend(true)
+        nativeSecondarySubtitleOverlay.setSuppressedForAlternateBackend(true)
 
         activeMediaKind = .video
         showVideoChrome()
@@ -1807,13 +1853,166 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             }
             PlaybackTrace.emit("[DEBUG-mpv] playback started path=\(sourceURL.path)")
             self.maybeStartSwitchStressHarness(generation: generation)
+            Task { @MainActor in
+                await PlaybackSmoothnessHarness.run(
+                    generation: generation,
+                    currentGeneration: { self.videoLoadGeneration },
+                    player: { self.player },
+                    playbackRate: {
+                        if self.mpvBackendActive {
+                            return self.activeSession?.isPlaying == true ? self.preferredPlaybackRate : 0
+                        }
+                        return self.player.rate
+                    },
+                    currentTimeSec: {
+                        if self.mpvBackendActive, let session = self.activeSession {
+                            return session.currentTimeSec
+                        }
+                        return CMTimeGetSeconds(self.player.currentTime())
+                    },
+                    sourcePath: { self.playbackSourceURL?.path ?? self.currentMediaURL?.path },
+                    playablePath: { self.observedItemPlayableURL?.path ?? self.activePlaybackFileURL?.path },
+                    isPreview: { self.isPreviewPlaybackActive },
+                    refusesExtend: { self.activePreviewRefusesExtend },
+                    isMpv: { self.mpvBackendActive }
+                )
+            }
         }
         start()
+    }
+
+    private func maybeStartMarketingScene() {
+        guard MarketingSceneHarness.isEnabled else { return }
+        MarketingSceneHarness.startIfNeeded(hooks: MarketingSceneHarness.Hooks(
+            isReady: { [weak self] in self?.player.currentItem?.status == .readyToPlay },
+            rate: { [weak self] in self?.player.rate ?? 0 },
+            time: { [weak self] in
+                guard let self else { return 0 }
+                return CMTimeGetSeconds(self.player.currentTime())
+            },
+            seekBy: { [weak self] delta in self?.commandSeek(bySeconds: delta) },
+            togglePlayPause: { [weak self] in self?.commandTogglePlayPause() },
+            subtitleTracks: { [weak self] in self?.cachedSubtitleTracks ?? [] },
+            selectPrimary: { [weak self] index in
+                guard let self else { return }
+                guard let index, index < self.cachedSubtitleTracks.count else {
+                    if self.primarySubtitlesEnabled { self.playbackSubtitleTogglePressed() }
+                    return
+                }
+                self.userDisabledSubtitlesForSourcePath = nil
+                self.subtitlesSettings.primaryEnabledSwitch.applySwitchState(true)
+                self.setPrimarySubtitlesEnabled(true)
+                self.suppressSubtitlePopUpAction = true
+                self.subtitlesSettings.primaryTrackPopUp.selectItem(at: index + 1)
+                self.suppressSubtitlePopUpAction = false
+                await self.applyPrimarySubtitleFromUI(enabled: true)
+                self.updatePlaybackSubtitleToggle()
+            },
+            selectSecondary: { [weak self] index in
+                guard let self else { return }
+                guard let index, index < self.cachedSubtitleTracks.count else {
+                    self.secondarySubtitlesEnabled = false
+                    self.subtitlesSettings.secondaryEnabledSwitch.applySwitchState(false)
+                    await self.applySecondarySubtitleFromUI(enabled: false)
+                    return
+                }
+                self.secondarySubtitlesEnabled = true
+                self.subtitlesSettings.secondaryEnabledSwitch.applySwitchState(true)
+                self.suppressSubtitlePopUpAction = true
+                self.subtitlesSettings.secondaryTrackPopUp.selectItem(at: index + 1)
+                self.suppressSubtitlePopUpAction = false
+                await self.applySecondarySubtitleFromUI(enabled: true)
+                self.updateSubtitleControlsAvailability()
+            },
+            primaryText: { [weak self] in self?.nativeSubtitleOverlay.displayedText ?? "" },
+            secondaryText: { [weak self] in self?.nativeSecondarySubtitleOverlay.displayedText ?? "" },
+            setChromeVisible: { [weak self] visible in
+                guard let self else { return }
+                self.marketingChromePinned = visible
+                if visible {
+                    self.noteImmersiveChromePointerActivity()
+                } else {
+                    self.immersiveChromeHideWorkItem?.cancel()
+                    self.immersiveChromeHideWorkItem = nil
+                    self.setImmersiveChromeVisible(false, animated: false)
+                }
+            },
+            openSettings: { [weak self] tab in
+                guard let self else { return }
+                self.showSettingsSheet()
+                self.selectVideoSettingsTab(index: tab)
+            },
+            openLibrary: { [weak self] folder in
+                guard let self else { return }
+                self.showPlaybackLibraryPanel()
+                self.mediaLibraryController.revealFolder(folder)
+            },
+            setContentSize: { [weak self] size in
+                guard let window = self?.view.window else { return }
+                window.setContentSize(size)
+                window.center()
+            }
+        ))
+    }
+
+    private func maybeStartSoakHarness() {
+        maybeStartMarketingScene()
+        guard PlaybackSoakHarness.isEnabled else { return }
+        PlaybackSoakHarness.startIfNeeded(hooks: PlaybackSoakHarness.Hooks(
+            currentMediaPath: { [weak self] in self?.currentMediaURL?.path },
+            isReady: { [weak self] in
+                guard let self else { return false }
+                if self.mpvBackendActive { return self.mpvPlaybackStarted }
+                return self.player.currentItem?.status == .readyToPlay
+            },
+            rate: { [weak self] in
+                guard let self else { return 0 }
+                if self.mpvBackendActive {
+                    return self.activeSession?.isPlaying == true ? self.preferredPlaybackRate : 0
+                }
+                return self.player.rate
+            },
+            time: { [weak self] in
+                guard let self else { return 0 }
+                if self.mpvBackendActive, let session = self.activeSession {
+                    return session.currentTimeSec
+                }
+                return CMTimeGetSeconds(self.player.currentTime())
+            },
+            duration: { [weak self] in self?.seekSlider.maxValue ?? 0 },
+            loadVideo: { [weak self] url in self?.loadVideo(url: url, replaceCurrent: true) },
+            seekBy: { [weak self] delta in self?.commandSeek(bySeconds: delta) },
+            togglePlayPause: { [weak self] in self?.commandTogglePlayPause() },
+            stepSpeed: { [weak self] step in self?.commandStepPlaybackSpeed(by: step) },
+            resetSpeed: { [weak self] in self?.commandResetPlaybackSpeed() },
+            subtitleTracks: { [weak self] in self?.cachedSubtitleTracks ?? [] },
+            selectSubtitle: { [weak self] index in
+                guard let self, index < self.cachedSubtitleTracks.count else { return }
+                self.userDisabledSubtitlesForSourcePath = nil
+                self.subtitlesSettings.primaryEnabledSwitch.applySwitchState(true)
+                self.setPrimarySubtitlesEnabled(true)
+                self.suppressSubtitlePopUpAction = true
+                self.subtitlesSettings.primaryTrackPopUp.selectItem(at: index + 1)
+                self.suppressSubtitlePopUpAction = false
+                await self.applyPrimarySubtitleFromUI(enabled: true)
+                self.updatePlaybackSubtitleToggle()
+            },
+            setSubtitlesEnabled: { [weak self] enabled in
+                guard let self else { return }
+                if enabled != self.primarySubtitlesEnabled {
+                    self.playbackSubtitleTogglePressed()
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            },
+            subtitlesEnabled: { [weak self] in self?.primarySubtitlesEnabled ?? false },
+            displayedSubtitle: { [weak self] in self?.nativeSubtitleOverlay.displayedText ?? "" }
+        ))
     }
 
     private static var switchStressHarnessStarted = false
 
     private func maybeStartSwitchStressHarness(generation: Int) {
+        maybeStartSoakHarness()
         guard PlaybackSwitchStressHarness.isEnabled else { return }
         guard !Self.switchStressHarnessStarted else { return }
         Self.switchStressHarnessStarted = true
@@ -1933,6 +2132,7 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             activeSession = nil
         }
         nativeSubtitleOverlay.setSuppressedForAlternateBackend(false)
+        nativeSecondarySubtitleOverlay.setSuppressedForAlternateBackend(false)
         playerSurfaceView.setMpvEmbeddingActive(false)
     }
 
@@ -2023,7 +2223,9 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         stopMpvBackend()
         beginSecurityScopedAccess(for: url)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 4
+        // Remux tip / progressive packages share the disk with background ffmpeg — give
+        // AVPlayer a deeper local cushion so picture stays smooth when remux I/O spikes.
+        item.preferredForwardBufferDuration = isGeneratedFallbackURL(url) ? 12 : 4
         item.audioTimePitchAlgorithm = .spectral
         PlaybackPipelinePolicy.configure(item)
         activePlaybackGeneration = generation
@@ -2195,7 +2397,14 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         lastPlaybackStartedItemID = itemID
 
         PlaybackTrace.emit("[DEBUG-playback] Ready to play")
-        showVideoChrome()
+        // Seek-window / tip reattach: chrome is already video — skip full showVideoChrome()
+        // (raisePlaybackChromeToFront + title sync) which nested layout into DesignLibrary.
+        if activeMediaKind != .video || playerSurfaceView.isHidden || controlsContainer.superview == nil {
+            showVideoChrome()
+        } else {
+            syncPlaybackBarVisibilityForCurrentState()
+            updatePlayPauseButtonIcon()
+        }
 
         let pending = pendingStartTimeAfterLoad ?? .zero
         let pendingSec = CMTimeGetSeconds(pending)
@@ -2254,29 +2463,97 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
                     }
                 }
                 self.startFreezeWatchdog(for: item)
-                Task {
+                // Defer track refresh off the Ready-to-play display cycle — probing dozens of
+                // remux subtitle tracks right here wedged MainActor after seek-window attach.
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard generation == self.videoLoadGeneration else { return }
                     await self.refreshAudioTrackPicker()
                     await self.refreshSubtitleSettings()
                 }
                 self.maybeStartSwitchStressHarness(generation: generation)
-                Task { @MainActor in
-                    await PlaybackSeekStressHarness.run(
-                        generation: generation,
-                        currentGeneration: { self.videoLoadGeneration },
-                        seekBySeconds: { self.commandSeek(bySeconds: $0) },
-                        playbackRate: {
-                            if self.mpvBackendActive {
-                                return self.activeSession?.isPlaying == true ? self.preferredPlaybackRate : 0
+                // Seek-stress fights incomplete seek-window remux (storms + SIGTERM races).
+                if !PlaybackTipTransportHarness.isEnabled {
+                    Task { @MainActor in
+                        await PlaybackSeekStressHarness.run(
+                            generation: generation,
+                            currentGeneration: { self.videoLoadGeneration },
+                            seekBySeconds: { self.commandSeek(bySeconds: $0) },
+                            playbackRate: {
+                                if self.mpvBackendActive {
+                                    return self.activeSession?.isPlaying == true ? self.preferredPlaybackRate : 0
+                                }
+                                return self.player.rate
+                            },
+                            currentTimeSec: {
+                                if self.mpvBackendActive, let session = self.activeSession {
+                                    return session.currentTimeSec
+                                }
+                                return CMTimeGetSeconds(self.player.currentTime())
                             }
-                            return self.player.rate
-                        },
-                        currentTimeSec: {
-                            if self.mpvBackendActive, let session = self.activeSession {
-                                return session.currentTimeSec
-                            }
-                            return CMTimeGetSeconds(self.player.currentTime())
-                        }
-                    )
+                        )
+                    }
+                }
+                // Smoothness: once per open generation — seek-window attach must not restart it.
+                if self.smoothnessHarnessRunGeneration != generation {
+                    self.smoothnessHarnessRunGeneration = generation
+                    Task { @MainActor in
+                        await PlaybackSmoothnessHarness.run(
+                            generation: generation,
+                            currentGeneration: { self.videoLoadGeneration },
+                            player: { self.player },
+                            playbackRate: {
+                                if self.mpvBackendActive {
+                                    return self.activeSession?.isPlaying == true ? self.preferredPlaybackRate : 0
+                                }
+                                return self.player.rate
+                            },
+                            currentTimeSec: {
+                                if self.mpvBackendActive, let session = self.activeSession {
+                                    return session.currentTimeSec
+                                }
+                                return CMTimeGetSeconds(self.player.currentTime())
+                            },
+                            sourcePath: { self.playbackSourceURL?.path ?? self.currentMediaURL?.path },
+                            playablePath: { self.observedItemPlayableURL?.path ?? self.activePlaybackFileURL?.path },
+                            isPreview: { self.isPreviewPlaybackActive },
+                            refusesExtend: { self.activePreviewRefusesExtend },
+                            isMpv: { self.mpvBackendActive }
+                        )
+                    }
+                }
+                if self.tipTransportHarnessRunGeneration != generation {
+                    self.tipTransportHarnessRunGeneration = generation
+                    Task { @MainActor in
+                        await PlaybackTipTransportHarness.run(
+                            generation: generation,
+                            currentGeneration: { self.videoLoadGeneration },
+                            playbackRate: {
+                                if self.mpvBackendActive {
+                                    return self.activeSession?.isPlaying == true ? self.preferredPlaybackRate : 0
+                                }
+                                return self.player.rate
+                            },
+                            currentTimeSec: {
+                                let local: Double
+                                if self.mpvBackendActive, let session = self.activeSession {
+                                    local = session.currentTimeSec
+                                } else {
+                                    local = CMTimeGetSeconds(self.player.currentTime())
+                                }
+                                guard local.isFinite else { return 0 }
+                                return self.activeSeekWindowStartSec + local
+                            },
+                            playableDurationSec: { self.activePlayableDurationSec },
+                            refusesExtend: { self.activePreviewRefusesExtend },
+                            seekBySeconds: { self.commandSeek(bySeconds: $0) },
+                            seekAbsolute: { target in
+                                self.seekSlider.doubleValue = target
+                                self.seekSliderChanged()
+                            },
+                            togglePlayPause: { self.commandTogglePlayPause() }
+                        )
+                    }
                 }
             }
             self.schedulePlaybackStartWhenBuffered(item: item, generation: generation, start: finishStart)
@@ -3790,7 +4067,7 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     }
 
     /// Opaque fill + separator border matching how the edit column reads over studio floor
-    /// (video bar stays frosted; translucent wash would brighten over the photo).
+    /// (video bar uses an opaque plate; translucent wash would brighten over the photo).
     private func styleImageToolsBar() {
         guard activeMediaKind == .image else {
             imageToolsBarFillView.isHidden = true
@@ -3798,16 +4075,12 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             return
         }
         let appearance = view.effectiveAppearance
-        imageControlsContainer.material = .contentBackground
-        imageControlsContainer.blendingMode = .withinWindow
-        imageControlsContainer.state = .active
-        imageControlsContainer.isEmphasized = false
         imageControlsContainer.wantsLayer = true
         imageControlsContainer.layer?.cornerRadius = MusicStylePlaybackBar.barCornerRadius
         imageControlsContainer.layer?.masksToBounds = true
         imageControlsContainer.layer?.shadowOpacity = 0
         imageControlsContainer.layer?.shadowPath = nil
-        // Clear VE tint — opaque fill view owns the color so the photo can’t lighten it.
+        // Fill view owns the studio wash so the photo can’t lighten it.
         imageControlsContainer.layer?.backgroundColor = nil
         imageControlsContainer.layer?.borderWidth = 1
         imageControlsContainer.layer?.borderColor = LaughTheme.imageStudioChromeBorder(appearance: appearance).cgColor
@@ -4695,31 +4968,37 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
 
     private func showCompatibilityFailure(_ notice: PlaybackUserNotice) {
         print("[DEBUG-playback] CompatibilityFailure: \(notice.message)")
-        switch notice.action {
-        case .openFileAccessSettings:
-            compatibilityBanner.onAction = { MacPrivacySettings.openFilesAndFoldersPrivacy() }
-        case .searchOnlineSubtitles:
-            compatibilityBanner.onAction = { [weak self] in
-                self?.hideCompatibilityFailure()
-                self?.searchOnlineSubtitlesPressed()
+        // Defer ALL banner mutations off the current display-cycle layout. Synchronous
+        // addSubview / constraint flips during nested layoutSubtreeIfNeeded recurse into
+        // macOS DesignLibrary (SwiftUI HStack) and SIGSEGV on Tahoe
+        // (`swift_getObjectType` / `swift_task_isMainExecutor`).
+        compatibilityFailureShowGeneration += 1
+        let generation = compatibilityFailureShowGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self, generation == self.compatibilityFailureShowGeneration else { return }
+            switch notice.action {
+            case .openFileAccessSettings:
+                self.compatibilityBanner.onAction = { MacPrivacySettings.openFilesAndFoldersPrivacy() }
+            case .searchOnlineSubtitles:
+                self.compatibilityBanner.onAction = { [weak self] in
+                    self?.hideCompatibilityFailure()
+                    self?.searchOnlineSubtitlesPressed()
+                }
+            case .useEmbeddedBitmapSubs:
+                self.compatibilityBanner.onAction = { [weak self] in
+                    self?.hideCompatibilityFailure()
+                    self?.restartWithEmbeddedBitmapSubs()
+                }
+            case nil:
+                self.compatibilityBanner.onAction = nil
             }
-        case .useEmbeddedBitmapSubs:
-            compatibilityBanner.onAction = { [weak self] in
-                self?.hideCompatibilityFailure()
-                self?.restartWithEmbeddedBitmapSubs()
+            self.compatibilityBanner.show(
+                message: notice.message,
+                actionTitle: notice.actionTitle
+            )
+            if self.compatibilityBanner.superview == nil {
+                self.view.addSubview(self.compatibilityBanner, positioned: .above, relativeTo: nil)
             }
-        case nil:
-            compatibilityBanner.onAction = nil
-        }
-        compatibilityBanner.show(
-            message: notice.message,
-            actionTitle: notice.actionTitle
-        )
-        // Defer z-order — calling raisePlaybackChromeToFront / addSubview during an active
-        // display-cycle layout recurses into macOS DesignLibrary (SwiftUI HStack) and can
-        // SIGSEGV on Tahoe (NaN executor / nested NSView layout).
-        if compatibilityBanner.superview == nil {
-            view.addSubview(compatibilityBanner, positioned: .above, relativeTo: nil)
         }
     }
 
@@ -4741,6 +5020,7 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     }
 
     private func hideCompatibilityFailure() {
+        compatibilityFailureShowGeneration += 1
         compatibilityBanner.hideBanner()
     }
 
@@ -4920,8 +5200,15 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
                     return false
                 }
 
-                let readable = await FFmpegVideoFallback.isPreviewReadableEnoughForPlayback(url: previewURL)
-                    || FFmpegVideoFallback.isOutputReadyForPlayback(at: previewURL)
+                // Incomplete tip packages must pass markOutputReady (A/V when source has audio).
+                // Byte-only preview readiness is for growing fMP4 on complete sources.
+                let readable: Bool
+                if incompleteSource {
+                    readable = FFmpegVideoFallback.isOutputReadyForPlayback(at: previewURL)
+                } else {
+                    readable = await FFmpegVideoFallback.isPreviewReadableEnoughForPlayback(url: previewURL)
+                        || FFmpegVideoFallback.isOutputReadyForPlayback(at: previewURL)
+                }
                 guard readable else { return false }
 
                 // Finished sparse remuxes of incomplete torrents advance the clock with a frozen
@@ -4937,9 +5224,8 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
 
                 // Probe once off the main thread; skip the 3s extent monitor for incomplete
                 // capped packages so ffmpeg -i doesn't fight AVPlayer for the same file.
-                let incompletePlayableSec = incompleteSource
-                    ? (FFmpegVideoFallback.remuxOutputDurationSec(at: previewURL) ?? 0)
-                    : 0
+                let previewPlayableSec = FFmpegVideoFallback.remuxOutputDurationSec(at: previewURL) ?? 0
+                let oversizedNoFullTwin = FFmpegVideoFallback.sourceTooLargeForRetainedRemux(inputURL)
 
                 await MainActor.run {
                     guard sessionToken == self.fallbackSessionToken else { return }
@@ -4964,12 +5250,19 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
                     let sourceDuration = self.activePreviewSourceDurationSec
                     PlaybackTrace.emit("[DEBUG-fallback] chunked preview start waitedMs=\(waitedMs) sourceDur=\(sourceDuration ?? 0)s")
                     self.activePreviewFullTargetURL = fullTargetURL
-                    self.activePlayableDurationSec = incompletePlayableSec
-                    self.activePreviewRefusesExtend = incompleteSource
-                    if !incompleteSource {
+                    self.activePlayableDurationSec = previewPlayableSec
+                    self.activeSeekWindowStartSec = 0
+                    // Tip-only packages (incomplete torrent OR oversized — no retained full twin)
+                    // refuse progressive extend; mid-bar scrub uses seek windows instead.
+                    self.activePreviewRefusesExtend = incompleteSource || oversizedNoFullTwin
+                    if !incompleteSource, !oversizedNoFullTwin {
                         _ = FFmpegVideoFallback.ensureBackgroundFullRemux(
                             inputURL: inputURL,
                             outputURL: fullTargetURL
+                        )
+                    } else if oversizedNoFullTwin {
+                        PlaybackTrace.emit(
+                            "[DEBUG-fallback] tip-only session (oversized) — seek windows for deep scrub path=\(inputURL.lastPathComponent)"
                         )
                     }
                     self.resolveAndAttach(
@@ -4977,7 +5270,15 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
                         sourceURL: inputURL,
                         generation: activeGeneration
                     )
-                    if !incompleteSource {
+                    if incompleteSource {
+                        self.startIncompleteDownloadCompletionWatch(
+                            previewURL: previewURL,
+                            fullTargetURL: fullTargetURL,
+                            sourceURL: inputURL,
+                            generation: activeGeneration,
+                            sessionToken: sessionToken
+                        )
+                    } else if !oversizedNoFullTwin {
                         self.startProgressiveExtentMonitor(
                             previewURL: previewURL,
                             sessionToken: sessionToken
@@ -4987,6 +5288,12 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
                             fullTargetURL: fullTargetURL,
                             sourceURL: inputURL,
                             generation: activeGeneration,
+                            sessionToken: sessionToken
+                        )
+                    } else {
+                        // Oversized tip package: no full-twin upgrade / extent grow.
+                        self.startProgressiveExtentMonitor(
+                            previewURL: previewURL,
                             sessionToken: sessionToken
                         )
                     }
@@ -5003,7 +5310,8 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
                 }
                 guard stillValid else { return }
 
-                if FFmpegVideoFallback.isFullRemuxReady(at: fullTargetURL) {
+                if FFmpegVideoFallback.isFullRemuxReady(at: fullTargetURL),
+                   !FFmpegVideoFallback.sourceTooLargeForRetainedRemux(inputURL) {
                     await MainActor.run {
                         guard sessionToken == self.fallbackSessionToken else { return }
                         self.fallbackInProgress = false
@@ -5109,10 +5417,14 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             activePreviewSourceDurationSec = nil
         }
         activePlayableDurationSec = 0
+        activeSeekWindowStartSec = 0
         activePreviewRefusesExtend = false
         progressiveExtendInProgress = false
         progressiveExtentMonitorToken += 1
+        incompleteDownloadWatchToken += 1
         progressiveSeekToken += 1
+        incompleteSeekWindowInFlightTargetSec = nil
+        incompleteSeekWindowPendingTargetSec = nil
         updateSeekBarPreparingState()
     }
 
@@ -5198,6 +5510,167 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         }
     }
 
+    /// Poll until a still-downloading source materializes, then kick the same preview→full
+    /// remux upgrade path complete files use from attach time.
+    private func startIncompleteDownloadCompletionWatch(
+        previewURL: URL,
+        fullTargetURL: URL,
+        sourceURL: URL,
+        generation: Int,
+        sessionToken: Int
+    ) {
+        incompleteDownloadWatchToken += 1
+        let token = incompleteDownloadWatchToken
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let pollIntervalNs: UInt64 = 1_500_000_000
+            while !Task.isCancelled {
+                let decision = await MainActor.run { () -> (shouldUpgrade: Bool, stillWatching: Bool) in
+                    guard token == self.incompleteDownloadWatchToken,
+                          sessionToken == self.fallbackSessionToken,
+                          generation == self.videoLoadGeneration else {
+                        return (false, false)
+                    }
+                    guard self.activePreviewRefusesExtend, self.isPreviewPlaybackActive else {
+                        return (false, false)
+                    }
+                    let incomplete = IncompleteMediaProbe.looksLikeIncompleteDownload(at: sourceURL)
+                    let shouldUpgrade = IncompletePlaybackUpgrade.shouldStartFullRemux(
+                        refusesExtend: self.activePreviewRefusesExtend,
+                        previewPlaybackActive: self.isPreviewPlaybackActive,
+                        sourceIncomplete: incomplete
+                    )
+                    return (shouldUpgrade, true)
+                }
+                guard decision.stillWatching else { return }
+
+                if decision.shouldUpgrade {
+                    await MainActor.run {
+                        guard token == self.incompleteDownloadWatchToken else { return }
+                        guard sessionToken == self.fallbackSessionToken else { return }
+                        guard generation == self.videoLoadGeneration else { return }
+                        self.beginFullRemuxUpgradeAfterDownloadComplete(
+                            previewURL: previewURL,
+                            fullTargetURL: fullTargetURL,
+                            sourceURL: sourceURL,
+                            generation: generation,
+                            sessionToken: sessionToken
+                        )
+                    }
+                    return
+                }
+
+                try? await Task.sleep(nanoseconds: pollIntervalNs)
+            }
+        }
+    }
+
+    /// Source finished downloading while the tip package is playing — start full remux and swap.
+    private func beginFullRemuxUpgradeAfterDownloadComplete(
+        previewURL: URL,
+        fullTargetURL: URL,
+        sourceURL: URL,
+        generation: Int,
+        sessionToken: Int
+    ) {
+        guard activePreviewRefusesExtend, isPreviewPlaybackActive else { return }
+        if FFmpegVideoFallback.sourceTooLargeForRetainedRemux(sourceURL) {
+            PlaybackTrace.emit(
+                "[DEBUG-fallback] download complete but oversized — keep tip + seek windows path=\(sourceURL.lastPathComponent)"
+            )
+            hideCompatibilityFailure()
+            return
+        }
+        // Keep refusesExtend until the full package attaches so tip EOS soft-lands instead of
+        // treating the short tip as the end of the movie while remux is still running.
+        hideCompatibilityFailure()
+        if isMutedForSwitch {
+            restoreAudioAfterSwitchSmoothly()
+        }
+        PlaybackTrace.emit(
+            "[DEBUG-fallback] download complete — scheduling full remux upgrade path=\(sourceURL.lastPathComponent)"
+        )
+        // Do not probe the playing tip with ffmpeg -i (extent monitor) — that fights AVPlayer
+        // for the same file and makes picture lag while audio stays fine.
+        scheduleGentleBackgroundFullRemux(
+            fullTargetURL: fullTargetURL,
+            sourceURL: sourceURL,
+            generation: generation,
+            sessionToken: sessionToken
+        )
+        scheduleUpgradeToFullRemux(
+            previewURL: previewURL,
+            fullTargetURL: fullTargetURL,
+            sourceURL: sourceURL,
+            generation: generation,
+            sessionToken: sessionToken
+        )
+    }
+
+    /// Start the heavy remux only when tip buffer is healthy (or tip is nearly over).
+    private func scheduleGentleBackgroundFullRemux(
+        fullTargetURL: URL,
+        sourceURL: URL,
+        generation: Int,
+        sessionToken: Int
+    ) {
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let pollIntervalNs: UInt64 = 500_000_000
+            while !Task.isCancelled {
+                let decision = await MainActor.run { () -> (launch: Bool, stop: Bool) in
+                    guard sessionToken == self.fallbackSessionToken,
+                          generation == self.videoLoadGeneration else {
+                        return (false, true)
+                    }
+                    guard self.isPreviewPlaybackActive else { return (false, true) }
+                    if FFmpegVideoFallback.isBackgroundFullRemuxing(outputURL: fullTargetURL)
+                        || FFmpegVideoFallback.isFullRemuxReady(at: fullTargetURL) {
+                        return (false, true)
+                    }
+
+                    let item = self.player.currentItem
+                    let current = CMTimeGetSeconds(self.player.currentTime())
+                    let itemDuration = CMTimeGetSeconds(item?.duration ?? .invalid)
+                    let remaining: Double? = {
+                        guard current.isFinite, itemDuration.isFinite, itemDuration > 0 else { return nil }
+                        return max(0, itemDuration - current)
+                    }()
+                    let bufferUnhealthy = item.map {
+                        let health = PlaybackBufferHealth.classify(
+                            keepUp: $0.isPlaybackLikelyToKeepUp,
+                            empty: $0.isPlaybackBufferEmpty,
+                            full: $0.isPlaybackBufferFull
+                        )
+                        return health == .starving || health == .buffering
+                    } ?? false
+
+                    let launch = IncompletePlaybackUpgrade.shouldLaunchBackgroundRemuxNow(
+                        tipRemainingSec: remaining,
+                        bufferUnhealthy: bufferUnhealthy
+                    )
+                    return (launch, false)
+                }
+                if decision.stop { return }
+                if decision.launch {
+                    await MainActor.run {
+                        guard sessionToken == self.fallbackSessionToken else { return }
+                        guard generation == self.videoLoadGeneration else { return }
+                        PlaybackTrace.emit(
+                            "[DEBUG-fallback] gentle full remux launch path=\(sourceURL.lastPathComponent)"
+                        )
+                        _ = FFmpegVideoFallback.ensureBackgroundFullRemux(
+                            inputURL: sourceURL,
+                            outputURL: fullTargetURL
+                        )
+                    }
+                    return
+                }
+                try? await Task.sleep(nanoseconds: pollIntervalNs)
+            }
+        }
+    }
+
     private func scheduleUpgradeToFullRemux(
         previewURL: URL,
         fullTargetURL: URL,
@@ -5234,6 +5707,8 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
                         resume = self.player.currentTime()
                     }
                     self.pendingStartTimeAfterLoad = resume
+                    self.pendingResumePlayingAfterLoad =
+                        self.player.rate > 0 || (self.pendingResumePlayingAfterLoad == true)
                     self.fallbackLastMethod = "remux"
                     self.fallbackConvertedOutputPaths.insert(fullTargetURL.path)
                     self.clearPreviewPlaybackState()
@@ -5244,6 +5719,11 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
                         generation: generation
                     )
                     try? FileManager.default.removeItem(at: previewURL)
+                    // Remuxed HEVC often needs a display nudge after item swap.
+                    self.kickVideoDisplayAfterSeek()
+                    if self.isMutedForSwitch {
+                        self.restoreAudioAfterSwitchSmoothly()
+                    }
                     Task { @MainActor in await self.refreshSubtitleSettings() }
                 }
                 return
@@ -5547,6 +6027,11 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         seekSlider.isContinuous = false
         seekSlider.controlSize = .mini
         seekSlider.useFlatBarAppearance(trackHeight: 3)
+        seekSlider.flatBarCell?.onTrackingChanged = { [weak self] tracking in
+            self?.seekSliderTracking = tracking
+            self?.lastSeekSliderInteractionAt = CFAbsoluteTimeGetCurrent()
+            self?.noteImmersiveChromePointerActivity()
+        }
 
         volumeCluster.orientation = .horizontal
         volumeCluster.alignment = .centerY
@@ -5568,9 +6053,12 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         volumeSlider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         volumeSlider.setContentHuggingPriority(.required, for: .horizontal)
         setupPlaybackTopRowLayout()
-        player.volume = 1
-        player.isMuted = false
-        desiredPlaybackVolume = 1
+        player.volume = desiredPlaybackVolume
+        player.isMuted = desiredPlaybackVolume < 0.01
+        volumeSlider.doubleValue = Double(desiredPlaybackVolume)
+        if desiredPlaybackVolume >= 0.05 {
+            volumeLevelBeforeUserMute = desiredPlaybackVolume
+        }
         updateVolumeMuteButtonIcon()
 
         currentTimeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -6099,6 +6587,11 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
                 title: "Primary",
                 toggle: s.primaryEnabledSwitch,
                 popUp: s.primaryTrackPopUp
+            ))
+            card.addRow(self.makeSettingsSubtitleTrackBlock(
+                title: "Secondary",
+                toggle: s.secondaryEnabledSwitch,
+                popUp: s.secondaryTrackPopUp
             ))
             card.addFinalRow(SettingsRowFactory.fullWidthRow(externalRow))
         }
@@ -8366,6 +8859,7 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             } catch {
                 tracks = []
             }
+            tracks = await nativeTracksWithSourceTitles(tracks, asset: item.asset)
         } else if let url = playbackSourceURL ?? currentMediaURL {
             let asset = AVURLAsset(url: url)
             do {
@@ -8387,9 +8881,11 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             if let sourcePath, userDisabledSubtitlesForSourcePath == sourcePath {
                 setPrimarySubtitlesEnabled(false)
             }
-            secondarySubtitlesEnabled = mpvBackendActive && mpvPlaybackStarted
-                ? (await isSecondarySubtitlesEnabled() || uiSecondaryOn)
-                : false
+            if mpvBackendActive, mpvPlaybackStarted {
+                secondarySubtitlesEnabled = await isSecondarySubtitlesEnabled() || uiSecondaryOn
+            } else {
+                secondarySubtitlesEnabled = !mpvBackendActive && nativeSubtitlePlayerItem() != nil && uiSecondaryOn
+            }
         }
 
         let primarySelected = primarySubtitlesEnabled
@@ -8452,7 +8948,7 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         } else if !mpvBackendActive {
             await applyPrimarySubtitleTrack(nil)
         }
-        if mpvBackendActive, mpvPlaybackStarted {
+        if (mpvBackendActive && mpvPlaybackStarted) || !mpvBackendActive {
             if secondarySubtitlesEnabled {
                 let popUpIndex = subtitlesSettings.secondaryTrackPopUp.indexOfSelectedItem
                 let track: SubtitleTrackInfo?
@@ -8471,7 +8967,6 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     }
 
     private func updateCompanionSubtitlesUI(allowHeavyProbe: Bool = true) {
-        // Tracks no longer lists Secondary (DirectMpv-only dual subs); keep this hook for probes.
         _ = allowHeavyProbe
     }
 
@@ -8539,7 +9034,13 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     @MainActor
     private func currentSecondarySubtitleTrack(in tracks: [SubtitleTrackInfo]) async -> SubtitleTrackInfo? {
         guard secondarySubtitlesEnabled, !tracks.isEmpty else { return nil }
-        guard mpvBackendActive, mpvPlaybackStarted else { return nil }
+        if !mpvBackendActive {
+            if let nativeSecondaryTrack, let match = tracks.first(where: { $0.backendID == nativeSecondaryTrack.backendID }) {
+                return match
+            }
+            return tracks.count > 1 ? tracks[1] : nil
+        }
+        guard mpvPlaybackStarted else { return nil }
         let selectedID = await Task.detached { [mpvController] in
             mpvController.selectedSubtitleTrackID(secondary: true)
         }.value
@@ -8606,6 +9107,7 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
 
         subtitlesSettings.setAppearanceControlsEnabled(canEditAppearance, delayEnabled: extended)
         subtitlesSettings.setMpvExclusiveControlsEnabled(extended)
+        let dualSubtitles = extended || nativeActive
 
         let hasVideo = activeMediaKind == .video && (currentMediaURL != nil || playbackSourceURL != nil)
         subtitlesSettings.searchOnlineButton.isEnabled = hasVideo
@@ -8616,8 +9118,8 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         subtitlesSettings.primaryTrackPopUp.isEnabled = !cachedSubtitleTracks.isEmpty
             || !cachedDiscoveredCompanions.isEmpty
             || lastExternalSubtitlePath != nil
-        subtitlesSettings.secondaryEnabledSwitch.isEnabled = extended && !cachedSubtitleTracks.isEmpty
-        subtitlesSettings.secondaryTrackPopUp.isEnabled = extended && secondarySubtitlesEnabled && !cachedSubtitleTracks.isEmpty
+        subtitlesSettings.secondaryEnabledSwitch.isEnabled = dualSubtitles && !cachedSubtitleTracks.isEmpty
+        subtitlesSettings.secondaryTrackPopUp.isEnabled = dualSubtitles && secondarySubtitlesEnabled && !cachedSubtitleTracks.isEmpty
         updateCompanionSubtitlesUI(allowHeavyProbe: allowHeavyProbe)
         updatePlaybackSubtitleToggle()
     }
@@ -8655,6 +9157,11 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     private func applyNativeSubtitleLiveStyle(from store: SettingsStore) {
         guard !mpvBackendActive else { return }
 
+        if secondarySubtitlesEnabled, nativeSecondarySubtitleOverlay.usesSidecarPlayback,
+           let currentSec = nativePlaybackTimeSec() {
+            nativeSecondarySubtitleOverlay.updateSidecar(at: currentSec, enabled: true, store: store)
+        }
+
         if primarySubtitlesEnabled {
             syncNativeSubtitleOverlay()
             nativeSubtitleOverlay.refreshAppearance(from: store, userInitiated: true)
@@ -8690,6 +9197,8 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         pendingCompanionSubtitlePath = nil
         nativeSubtitleOverlay.clearSidecar()
         nativeSubtitleOverlay.detach()
+        clearNativeSecondarySubtitles()
+        nativeSubtitleManifest = nil
     }
 
     private func updatePlaybackSubtitleToggle() {
@@ -8911,9 +9420,107 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         return selectedIndex == optionIndex
     }
 
+    /// Restores source track titles lost in the `mov_text` remux (Forced / SDH / regional).
+    @MainActor
+    private func nativeTracksWithSourceTitles(
+        _ tracks: [SubtitleTrackInfo],
+        asset: AVAsset
+    ) async -> [SubtitleTrackInfo] {
+        guard let packageURL = (asset as? AVURLAsset)?.url, packageURL.isFileURL, !tracks.isEmpty else {
+            return tracks
+        }
+        let packagePath = packageURL.standardizedFileURL.path
+        let manifest: RemuxSubtitleManifest?
+        if let cached = nativeSubtitleManifest, cached.packagePath == packagePath {
+            manifest = cached.manifest
+        } else {
+            let sourceURL = playbackSourceURL ?? currentMediaURL
+            manifest = await Task.detached(priority: .utility) {
+                FFmpegVideoFallback.subtitleManifest(forPackage: packageURL, sourceURL: sourceURL)
+            }.value
+            nativeSubtitleManifest = (packagePath, manifest)
+            PlaybackTrace.emit(
+                "[subs] remux manifest entries=\(manifest?.entries.count ?? -1) native=\(tracks.count) titles=\(manifest?.entries.compactMap(\.title).prefix(4).joined(separator: "|") ?? "")"
+            )
+        }
+        guard let manifest else { return tracks }
+        return SubtitleTrackCatalog.applyingRemuxManifest(tracks, manifest: manifest)
+    }
+
+    @MainActor
+    private func clearNativeSecondarySubtitles() {
+        nativeSecondaryLoadGeneration += 1
+        nativeSecondaryTrack = nil
+        nativeSecondarySubtitleOverlay.clearSidecar()
+    }
+
+    /// Native dual subtitles: the secondary track is extracted to SRT and drawn by a top overlay
+    /// (AVPlayer renders only one legible option at a time).
+    @MainActor
+    private func applyNativeSecondarySubtitleTrack(_ track: SubtitleTrackInfo?) async {
+        guard let track, secondarySubtitlesEnabled else {
+            clearNativeSecondarySubtitles()
+            return
+        }
+        if nativeSecondaryTrack?.backendID == track.backendID,
+           nativeSecondarySubtitleOverlay.usesSidecarPlayback {
+            return
+        }
+        clearNativeSecondarySubtitles()
+        nativeSecondaryTrack = track
+        let generation = nativeSecondaryLoadGeneration
+
+        let sidecarURL: URL?
+        switch track.backendID {
+        case .companionSidecar(let path), .externalMpv(_, let path):
+            sidecarURL = SidecarSubtitleLoader.isNativeRenderableSidecar(path) ? URL(fileURLWithPath: path) : nil
+        case .avFoundation:
+            guard let source = nativeSecondaryExtractSource(for: track) else {
+                sidecarURL = nil
+                break
+            }
+            sidecarURL = await Task.detached(priority: .userInitiated) {
+                FFmpegVideoFallback.extractTextSubtitleSRT(inputURL: source.0, subtitleIndex: source.1)
+            }.value
+        case .mpv, .embeddedBitmapOverlay:
+            sidecarURL = nil
+        }
+        guard generation == nativeSecondaryLoadGeneration, !mpvBackendActive, secondarySubtitlesEnabled else { return }
+        guard let sidecarURL else {
+            PlaybackTrace.emit("[subs] secondary unavailable on native path: \(track.menuTitle)")
+            return
+        }
+        nativeSecondarySubtitleOverlay.loadSidecar(url: sidecarURL)
+        if let currentSec = nativePlaybackTimeSec() {
+            nativeSecondarySubtitleOverlay.updateSidecar(at: currentSec, enabled: true, store: SettingsStore.shared)
+        }
+    }
+
+    /// Container + subtitle-stream index to extract for a native (AVFoundation) track.
+    private func nativeSecondaryExtractSource(for track: SubtitleTrackInfo) -> (URL, Int)? {
+        let nativeTracks = cachedSubtitleTracks.filter {
+            if case .avFoundation = $0.backendID { return true }
+            return false
+        }
+        guard let position = nativeTracks.firstIndex(where: { $0.backendID == track.backendID }) else { return nil }
+        if let manifest = nativeSubtitleManifest?.manifest,
+           let source = playbackSourceURL ?? currentMediaURL,
+           let entry = SubtitleTrackCatalog.manifestEntry(for: nativeTracks[position], in: nativeTracks, manifest: manifest) {
+            return (source, entry.sourceSubtitleIndex)
+        }
+        guard let packageURL = (nativeSubtitlePlayerItem()?.asset as? AVURLAsset)?.url, packageURL.isFileURL else {
+            return nil
+        }
+        return (packageURL, position)
+    }
+
     @MainActor
     private func applySecondarySubtitleTrack(_ track: SubtitleTrackInfo?) async {
-        guard mpvBackendActive, mpvPlaybackStarted else { return }
+        if !mpvBackendActive {
+            await applyNativeSecondarySubtitleTrack(track)
+            return
+        }
+        guard mpvPlaybackStarted else { return }
         if let track, case .mpv(let id) = track.backendID {
             _ = await Task.detached { [mpvController] in
                 mpvController.setSubtitleTrackID(id, secondary: true)
@@ -9035,7 +9642,7 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         var index = subtitlesSettings.secondaryTrackPopUp.indexOfSelectedItem
         if index <= 0 {
             if autoSelectDefault, cachedSubtitleTracks.count > 1 {
-                index = 1
+                index = subtitlesSettings.primaryTrackPopUp.indexOfSelectedItem == 1 ? 2 : 1
                 suppressSubtitlePopUpAction = true
                 subtitlesSettings.secondaryTrackPopUp.selectItem(at: index)
                 suppressSubtitlePopUpAction = false
@@ -10013,6 +10620,10 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             return
         }
 
+        if handleIncompleteTipEndOfStreamIfNeeded() {
+            return
+        }
+
         if let source = playbackSourceURL ?? currentMediaURL, !isGeneratedFallbackURL(source) {
             PlaybackResumeStore.clear(for: source)
         }
@@ -10027,6 +10638,75 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             self?.startPlaybackAtPreferredRate()
             self?.updatePlayPauseButtonIcon()
         }
+    }
+
+    /// Tip package reached EOS: soft-land while still downloading, or kick full remux if the
+    /// source just finished (watcher may not have fired yet).
+    @discardableResult
+    private func handleIncompleteTipEndOfStreamIfNeeded() -> Bool {
+        guard activePreviewRefusesExtend, isPreviewPlaybackActive else { return false }
+        guard let sourceURL = playbackSourceURL ?? currentMediaURL,
+              let fullTargetURL = activePreviewFullTargetURL,
+              let previewURL = observedItemPlayableURL else { return false }
+
+        let incomplete = IncompleteMediaProbe.looksLikeIncompleteDownload(at: sourceURL)
+
+        let oversizedNoFullTwin = FFmpegVideoFallback.sourceTooLargeForRetainedRemux(sourceURL)
+        if IncompletePlaybackUpgrade.shouldUpgradeAtTipEndOfStream(
+            refusesExtend: true,
+            sourceIncomplete: incomplete
+        ), !oversizedNoFullTwin {
+            beginFullRemuxUpgradeAfterDownloadComplete(
+                previewURL: previewURL,
+                fullTargetURL: fullTargetURL,
+                sourceURL: sourceURL,
+                generation: videoLoadGeneration,
+                sessionToken: fallbackSessionToken
+            )
+            // Tip already ended — hold the session until full remux attaches (don't EOS-clean).
+            player.pause()
+            if isMutedForSwitch {
+                restoreAudioAfterSwitchSmoothly()
+            }
+            updatePlayPauseButtonIcon()
+            PlaybackTrace.emit(
+                "[DEBUG-fallback] tip EOS after download complete — waiting for full remux path=\(sourceURL.lastPathComponent)"
+            )
+            return true
+        }
+
+        if IncompletePlaybackUpgrade.shouldSoftLandTipEndOfStream(
+            refusesExtend: true,
+            sourceIncomplete: incomplete
+        ) || (activePreviewRefusesExtend && oversizedNoFullTwin) {
+            // Pull back from the last frame so the next Play does not instantly re-fire EOS.
+            let safeTip = IncompletePlaybackUpgrade.clampSeekIntoTipPackage(
+                targetSec: activePlayableDurationSec,
+                playableSec: activePlayableDurationSec,
+                refusesExtend: true
+            ) ?? IncompletePlaybackUpgrade.tipSeekBarMaxSec(playableSec: activePlayableDurationSec)
+            player.pause()
+            if isMutedForSwitch {
+                restoreAudioAfterSwitchSmoothly()
+            }
+            if safeTip > 0.5 {
+                player.seek(
+                    to: CMTime(seconds: safeTip, preferredTimescale: 600),
+                    toleranceBefore: .zero,
+                    toleranceAfter: .zero
+                )
+            }
+            if incomplete {
+                showCompatibilityFailure(PlaybackErrorFormatter.stillDownloadingNotice(for: sourceURL))
+            }
+            updatePlayPauseButtonIcon()
+            PlaybackTrace.emit(
+                "[DEBUG-fallback] tip package EOS soft-land incomplete=\(incomplete) oversized=\(oversizedNoFullTwin) path=\(sourceURL.lastPathComponent)"
+            )
+            return true
+        }
+
+        return false
     }
 
     @objc private func videoFitChanged() {
@@ -10772,6 +11452,8 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
 
     private var immersiveChromePinnedVisible: Bool {
         dragSessionActive
+            || seekSliderTracking
+            || marketingChromePinned
             || queuePopover?.isShown == true
             || (!rightSettingsSheet.isHidden && playbackLibraryOverlay == .closed)
     }
@@ -11012,6 +11694,7 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             playerSurfaceView.forceMpvLayoutResync()
         }
         nativeSubtitleOverlay.install(in: playerSurfaceView)
+        nativeSecondarySubtitleOverlay.install(in: playerSurfaceView)
     }
 
     private func installScreenParameterObserverIfNeeded() {
@@ -11513,6 +12196,8 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             }
         }
         if mpvBackendActive, let session = activeSession {
+            seekSlider.flatBarCell?.availableFraction = nil
+            seekSlider.flatBarCell?.availableStartFraction = nil
             let durationSec = session.durationSec
             let currentSec = session.currentTimeSec
             if durationSec.isFinite, durationSec > 0 {
@@ -11531,21 +12216,49 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         }
         logBufferStateChanges(item: currentItem)
         let itemDurationSec = CMTimeGetSeconds(currentItem.duration)
-        let currentSec = CMTimeGetSeconds(player.currentTime())
+        let localSec = CMTimeGetSeconds(player.currentTime())
         let durationSec: Double
+        // Incomplete tip / seek-window: bar + labels use absolute movie time.
+        let labelDurationSec: Double
+        var availableStartFraction: CGFloat?
+        var availableEndFraction: CGFloat?
+        let displaySec: Double
         if activePreviewRefusesExtend {
-            // The preview package is capped (~2 min). The bar shows the movie length.
             guard let sourceDuration = activePreviewSourceDurationSec, sourceDuration > 1 else {
+                seekSlider.flatBarCell?.availableFraction = nil
+                seekSlider.flatBarCell?.availableStartFraction = nil
                 totalTimeLabel.stringValue = "--:--"
                 updateSeekBarPreparingState()
                 return
             }
+            labelDurationSec = sourceDuration
             durationSec = sourceDuration
+            let tipPlayable: Double
+            if activePlayableDurationSec > 3 {
+                tipPlayable = activePlayableDurationSec
+            } else if itemDurationSec.isFinite, itemDurationSec > 1 {
+                tipPlayable = itemDurationSec
+            } else {
+                tipPlayable = min(sourceDuration, FFmpegVideoFallback.incompleteTipPackageCapSec)
+            }
+            let windowStart = max(0, activeSeekWindowStartSec)
+            let scrubMax = IncompletePlaybackUpgrade.tipSeekBarMaxSec(playableSec: tipPlayable)
+            availableStartFraction = CGFloat(max(0, min(1, windowStart / sourceDuration)))
+            availableEndFraction = CGFloat(
+                max(0, min(1, (windowStart + scrubMax) / sourceDuration))
+            )
+            displaySec = windowStart + (localSec.isFinite ? max(0, localSec) : 0)
         } else if isPreviewPlaybackActive, let sourceDuration = activePreviewSourceDurationSec, sourceDuration > 0 {
             durationSec = sourceDuration
+            labelDurationSec = sourceDuration
+            displaySec = localSec
         } else if itemDurationSec.isFinite && itemDurationSec > 0 {
             durationSec = itemDurationSec
+            labelDurationSec = itemDurationSec
+            displaySec = localSec
         } else {
+            seekSlider.flatBarCell?.availableFraction = nil
+            seekSlider.flatBarCell?.availableStartFraction = nil
             updateSeekBarPreparingState()
             return
         }
@@ -11555,22 +12268,41 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             if abs(seekSlider.maxValue - durationSec) > 0.5 {
                 seekSlider.maxValue = durationSec
             }
+            if let flat = seekSlider.flatBarCell {
+                if flat.availableStartFraction != availableStartFraction
+                    || flat.availableFraction != availableEndFraction {
+                    flat.availableStartFraction = availableStartFraction
+                    flat.availableFraction = availableEndFraction
+                    seekSlider.needsDisplay = true
+                }
+            }
             if !isSeekBarPreparing {
-                let clamped = max(0, min(currentSec, durationSec))
+                let clamped = max(0, min(displaySec, durationSec))
                 if abs(seekSlider.doubleValue - clamped) > 0.04 {
                     seekSlider.doubleValue = clamped
                 }
             }
             CATransaction.commit()
-            currentTimeLabel.stringValue = formatTime(currentSec)
-            totalTimeLabel.stringValue = formatTime(durationSec)
+            currentTimeLabel.stringValue = formatTime(displaySec)
+            totalTimeLabel.stringValue = formatTime(labelDurationSec)
         }
         if !mpvBackendActive, primarySubtitlesEnabled, nativeSubtitleOverlay.usesSidecarPlayback {
             nativeSubtitleOverlay.updateSidecar(
-                at: currentSec,
+                at: localSec,
                 enabled: true,
                 store: SettingsStore.shared
             )
+        }
+        if nativeSecondarySubtitleOverlay.usesSidecarPlayback {
+            if !mpvBackendActive, secondarySubtitlesEnabled {
+                nativeSecondarySubtitleOverlay.updateSidecar(
+                    at: localSec,
+                    enabled: true,
+                    store: SettingsStore.shared
+                )
+            } else {
+                clearNativeSecondarySubtitles()
+            }
         }
         persistPlaybackResumePosition()
         updateSeekBarPreparingState()
@@ -11633,6 +12365,8 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     /// Seek chrome while the logical source and AVPlayer item disagree (A→B handoff).
     private func presentTimelinePlaceholders() {
         currentTimeLabel.stringValue = "···"
+        seekSlider.flatBarCell?.availableFraction = nil
+        seekSlider.flatBarCell?.availableStartFraction = nil
         // Keep a probed duration for the *new* source if we already have one; never keep the
         // previous item's maxValue (that is the visible "wrong duration" bug).
         if let preview = activePreviewSourceDurationSec, preview > 1 {
@@ -11768,6 +12502,26 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         } else if player.rate > 0 {
             player.pause()
         } else {
+            // Tip soft-land can leave the playhead on the last frame; nudge inside before play
+            // so we do not immediately re-enter DidPlayToEndTime → pause.
+            if activePreviewRefusesExtend,
+               let tip = IncompletePlaybackUpgrade.clampSeekIntoTipPackage(
+                   targetSec: CMTimeGetSeconds(player.currentTime()),
+                   playableSec: activePlayableDurationSec,
+                   refusesExtend: true
+               ) {
+                player.seek(
+                    to: CMTime(seconds: tip, preferredTimescale: 600),
+                    toleranceBefore: .zero,
+                    toleranceAfter: .zero
+                ) { [weak self] _ in
+                    self?.startPlaybackAtPreferredRate()
+                    self?.updatePlayPauseButtonIcon()
+                }
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+                print(String(format: "[DEBUG-ui] playPause=%.2fms tipNudge", elapsedMs))
+                return
+            }
             startPlaybackAtPreferredRate()
         }
         updatePlayPauseButtonIcon()
@@ -11776,10 +12530,18 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     }
 
     @objc private func seekSliderChanged() {
+        guard !isSeekingFromUI else { return }
         let start = CFAbsoluteTimeGetCurrent()
         let targetSec = seekSlider.doubleValue
         PlaybackTrace.emit(String(format: "[DEBUG-ui] seek_bar target=%.2fs rate=%.2f", targetSec, player.rate))
+        // Incomplete tip / seek-window: slider is absolute movie time. Stay inside the
+        // current package when possible; otherwise remux a new window at the click.
+        if activePreviewRefusesExtend {
+            handleIncompleteAbsoluteSeek(to: targetSec)
+            return
+        }
         if isPreviewPlaybackActive,
+           !activePreviewRefusesExtend,
            targetSec > activePlayableDurationSec - 5,
            let sourceDuration = activePreviewSourceDurationSec,
            targetSec < sourceDuration - 5 {
@@ -11812,15 +12574,245 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         }
     }
 
+    /// Absolute timeline scrub while on an incomplete tip / seek-window package.
+    private func handleIncompleteAbsoluteSeek(to absoluteTargetSec: Double) {
+        guard playbackSourceURL != nil || currentMediaURL != nil else { return }
+        let playable: Double = {
+            if activePlayableDurationSec > 3 { return activePlayableDurationSec }
+            let itemDur = CMTimeGetSeconds(player.currentItem?.duration ?? .invalid)
+            return itemDur.isFinite && itemDur > 3 ? itemDur : 0
+        }()
+        let windowStart = activeSeekWindowStartSec
+        let localTarget = absoluteTargetSec - windowStart
+        let safeLocal = IncompletePlaybackUpgrade.tipSeekBarMaxSec(playableSec: playable)
+        if localTarget >= -0.25, localTarget <= safeLocal + 0.25 {
+            let clampedLocal = min(max(0, localTarget), safeLocal)
+            let wasPlaying = player.rate > 0.01
+            PlaybackTrace.emit(String(
+                format: "[DEBUG-ui] incomplete local seek abs=%.1fs → local=%.1fs (window=%.1fs)",
+                absoluteTargetSec,
+                clampedLocal,
+                windowStart
+            ))
+            performCooperativeSeek(
+                to: CMTime(seconds: clampedLocal, preferredTimescale: 600),
+                precise: false
+            ) { [weak self] _ in
+                guard let self else { return }
+                if wasPlaying { self.startPlaybackAtPreferredRate() }
+                self.updatePlayPauseButtonIcon()
+            }
+            return
+        }
+        performIncompleteSeekWindow(to: absoluteTargetSec)
+    }
+
+    private func performIncompleteSeekWindow(to absoluteTargetSec: Double) {
+        guard let sourceURL = playbackSourceURL ?? currentMediaURL else { return }
+        let sourceDuration = activePreviewSourceDurationSec
+            ?? {
+                let itemDur = CMTimeGetSeconds(player.currentItem?.duration ?? .invalid)
+                return itemDur.isFinite && itemDur > 1 ? itemDur : nil
+            }()
+        guard let sourceDuration, sourceDuration > 1 else {
+            softLandIncompleteSeekFailure(sourceURL: sourceURL, absoluteTargetSec: absoluteTargetSec)
+            return
+        }
+        let target = min(max(0, absoluteTargetSec), max(0, sourceDuration - 5))
+        // One seek-window remux at a time — superseding mid-ffmpeg caused Tahoe SIGSEGV.
+        // Queue the latest click and apply when the in-flight window finishes.
+        if let inFlight = incompleteSeekWindowInFlightTargetSec {
+            incompleteSeekWindowPendingTargetSec = target
+            PlaybackTrace.emit(String(
+                format: "[DEBUG-fallback] incomplete seek window busy t=%.1fs (in-flight %.1fs) → queued",
+                target,
+                inFlight
+            ))
+            return
+        }
+        incompleteSeekWindowPendingTargetSec = nil
+        let wasPlaying = player.rate > 0.01 || (pendingResumePlayingAfterLoad == true)
+        let generation = videoLoadGeneration
+        progressiveSeekToken += 1
+        let seekToken = progressiveSeekToken
+        incompleteSeekWindowInFlightTargetSec = target
+
+        playbackPrepareActive = true
+        updateSeekBarPreparingState()
+        // No banner here — addSubview during seek-window attach still stresses Tahoe layout.
+        // Seek-bar preparing wash is enough feedback.
+        PlaybackTrace.emit(String(
+            format: "[DEBUG-fallback] incomplete seek window request t=%.1fs path=%@",
+            target,
+            sourceURL.lastPathComponent
+        ))
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let startResult = FFmpegVideoFallback.beginSeekWindowRemux(
+                inputURL: sourceURL,
+                startSec: target,
+                sourceDurationSec: sourceDuration
+            )
+            let outputURL: URL?
+            switch startResult {
+            case .cacheHit(let url), .started(let url):
+                outputURL = url
+            case .refusedHollow, .failed:
+                outputURL = nil
+            }
+
+            guard let outputURL else {
+                await MainActor.run {
+                    guard seekToken == self.progressiveSeekToken, generation == self.videoLoadGeneration else { return }
+                    self.clearIncompleteSeekWindowInFlight(matching: target)
+                    self.playbackPrepareActive = false
+                    self.updateSeekBarPreparingState()
+                    self.softLandIncompleteSeekFailure(sourceURL: sourceURL, absoluteTargetSec: target)
+                    self.flushPendingIncompleteSeekWindowIfNeeded()
+                }
+                return
+            }
+
+            let pollIntervalNs: UInt64 = 200_000_000
+            let maxWaitNs: UInt64 = 90 * 1_000_000_000
+            var waited: UInt64 = 0
+            while waited < maxWaitNs {
+                if FFmpegVideoFallback.isOutputReadyForPlayback(at: outputURL),
+                   !FFmpegVideoFallback.remuxLooksTooSparseForPlayback(at: outputURL) {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: pollIntervalNs)
+                waited += pollIntervalNs
+            }
+
+            let ready = FFmpegVideoFallback.isOutputReadyForPlayback(at: outputURL)
+                && !FFmpegVideoFallback.remuxLooksTooSparseForPlayback(at: outputURL)
+            let playableSec = ready
+                ? (FFmpegVideoFallback.remuxOutputDurationSec(at: outputURL) ?? FFmpegVideoFallback.incompleteTipPackageCapSec)
+                : 0
+            let waitedMs = Double(waited) / 1_000_000
+
+            await MainActor.run {
+                guard seekToken == self.progressiveSeekToken, generation == self.videoLoadGeneration else { return }
+                self.clearIncompleteSeekWindowInFlight(matching: target)
+                self.playbackPrepareActive = false
+                self.updateSeekBarPreparingState()
+                guard ready, playableSec > 3 else {
+                    self.softLandIncompleteSeekFailure(sourceURL: sourceURL, absoluteTargetSec: target)
+                    self.flushPendingIncompleteSeekWindowIfNeeded()
+                    return
+                }
+                PlaybackTrace.emit(String(
+                    format: "[DEBUG-fallback] incomplete seek window ready t=%.1fs playable=%.1fs waitedMs=%.0f",
+                    target,
+                    playableSec,
+                    waitedMs
+                ))
+                // Prefer a newer scrub queued while we remuxed.
+                if let pending = self.incompleteSeekWindowPendingTargetSec, abs(pending - target) > 2 {
+                    self.flushPendingIncompleteSeekWindowIfNeeded()
+                    return
+                }
+                self.incompleteSeekWindowPendingTargetSec = nil
+                self.activeSeekWindowStartSec = target
+                self.activePlayableDurationSec = playableSec
+                self.activePreviewRefusesExtend = true
+                self.pendingStartTimeAfterLoad = .zero
+                self.pendingResumePlayingAfterLoad = wasPlaying
+                self.hideCompatibilityFailure()
+                // Next runloop — attach during CA display-cycle layout crashes DesignLibrary.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          seekToken == self.progressiveSeekToken,
+                          generation == self.videoLoadGeneration else { return }
+                    self.resolveAndAttach(
+                        playableURL: outputURL,
+                        sourceURL: sourceURL,
+                        generation: generation
+                    )
+                }
+            }
+        }
+    }
+
+    private func clearIncompleteSeekWindowInFlight(matching target: Double) {
+        if incompleteSeekWindowInFlightTargetSec == target {
+            incompleteSeekWindowInFlightTargetSec = nil
+        }
+    }
+
+    private func flushPendingIncompleteSeekWindowIfNeeded() {
+        guard incompleteSeekWindowInFlightTargetSec == nil,
+              let pending = incompleteSeekWindowPendingTargetSec else { return }
+        incompleteSeekWindowPendingTargetSec = nil
+        PlaybackTrace.emit(String(
+            format: "[DEBUG-fallback] incomplete seek window flush pending t=%.1fs",
+            pending
+        ))
+        performIncompleteSeekWindow(to: pending)
+    }
+
+    private func softLandIncompleteSeekFailure(sourceURL: URL, absoluteTargetSec: Double) {
+        showCompatibilityFailure(PlaybackErrorFormatter.stillDownloadingNotice(for: sourceURL))
+        let playable = activePlayableDurationSec > 3 ? activePlayableDurationSec : 0
+        let local = IncompletePlaybackUpgrade.tipSeekBarMaxSec(playableSec: playable)
+        let wasPlaying = player.rate > 0.01
+        PlaybackTrace.emit(String(
+            format: "[DEBUG-fallback] incomplete seek window fail abs=%.1fs → local=%.1fs window=%.1fs",
+            absoluteTargetSec,
+            local,
+            activeSeekWindowStartSec
+        ))
+        performCooperativeSeek(
+            to: CMTime(seconds: local, preferredTimescale: 600),
+            precise: false
+        ) { [weak self] _ in
+            guard let self else { return }
+            if wasPlaying { self.startPlaybackAtPreferredRate() }
+            self.updatePlayPauseButtonIcon()
+        }
+    }
+
     private func performProgressiveSeek(to targetSec: Double) {
         guard let previewURL = observedItemPlayableURL,
               let sourceURL = playbackSourceURL ?? currentMediaURL else { return }
         let wasPlaying = player.rate > 0 || (pendingResumePlayingAfterLoad == true)
         let generation = videoLoadGeneration
-        progressiveSeekToken += 1
-        let seekToken = progressiveSeekToken
 
-        // Deep seeks almost always wait on the full remux — make sure it is running.
+        // Tip-only / incomplete / oversized: absolute seek windows.
+        if activePreviewRefusesExtend || FFmpegVideoFallback.sourceTooLargeForRetainedRemux(sourceURL) {
+            performIncompleteSeekWindow(to: targetSec)
+            return
+        }
+
+        // Full remux already ready → attach and land there.
+        if let fullTarget = activePreviewFullTargetURL,
+           FFmpegVideoFallback.isFullRemuxReady(at: fullTarget) {
+            progressiveSeekToken += 1
+            hideCompatibilityFailure()
+            pendingStartTimeAfterLoad = CMTime(seconds: targetSec, preferredTimescale: 600)
+            pendingResumePlayingAfterLoad = wasPlaying
+            clearPreviewPlaybackState()
+            fallbackConvertedOutputPaths.insert(fullTarget.path)
+            PlaybackTrace.emit(String(
+                format: "[DEBUG-fallback] progressive seek → full remux ready t=%.1fs",
+                targetSec
+            ))
+            DispatchQueue.main.async { [weak self] in
+                guard let self, generation == self.videoLoadGeneration else { return }
+                self.resolveAndAttach(
+                    playableURL: fullTarget,
+                    sourceURL: sourceURL,
+                    generation: generation
+                )
+            }
+            return
+        }
+
+        // Keep cooking the full remux, but do NOT soft-land the tip and wait —
+        // mid-bar scrub must land via seek window immediately (soft-land felt broken
+        // and stacked layout churn that crashed DesignLibrary on Tahoe).
         if let fullTarget = activePreviewFullTargetURL {
             _ = FFmpegVideoFallback.ensureBackgroundFullRemux(
                 inputURL: sourceURL,
@@ -11828,104 +12820,41 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
             )
         }
 
-        // Soft-land on the tip of what's already playable instead of freezing on a banner.
-        let tip = max(0, activePlayableDurationSec - 0.35)
-        if tip > 1, tip + 1 < targetSec {
+        // Growing tip already covers the click → seek inside the tip package.
+        let playable = max(
+            activePlayableDurationSec,
+            FFmpegVideoFallback.remuxOutputDurationSec(at: previewURL) ?? 0
+        )
+        let tipCoversTarget = playable >= targetSec - 2 && playable > 3
+        if tipCoversTarget {
+            progressiveSeekToken += 1
+            activePlayableDurationSec = max(activePlayableDurationSec, playable)
+            PlaybackTrace.emit(String(
+                format: "[DEBUG-fallback] progressive seek → tip extent t=%.1fs playable=%.1fs",
+                targetSec,
+                playable
+            ))
             performCooperativeSeek(
-                to: CMTime(seconds: tip, preferredTimescale: 600),
+                to: CMTime(seconds: min(targetSec, playable - 0.5), preferredTimescale: 600),
                 precise: false
-            )
-        } else if player.rate > 0 {
-            player.pause()
+            ) { [weak self] _ in
+                guard let self else { return }
+                if wasPlaying { self.startPlaybackAtPreferredRate() }
+            }
+            return
         }
 
+        // fullRemuxReady already handled above — deep seek → window.
+        guard IncompletePlaybackUpgrade.shouldOpenSeekWindowForProgressiveDeepSeek(
+            fullRemuxReady: false,
+            tipCoversTarget: tipCoversTarget
+        ) else { return }
         PlaybackTrace.emit(String(
-            format: "[DEBUG-fallback] progressive seek wait target=%.1fs playable=%.1fs",
+            format: "[DEBUG-fallback] progressive seek → window (full remux not ready) t=%.1fs playable=%.1fs",
             targetSec,
-            activePlayableDurationSec
+            playable
         ))
-
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            let pollIntervalNs: UInt64 = 200_000_000
-            let maxWaitNs: UInt64 = 90 * 1_000_000_000
-            var waited: UInt64 = 0
-            var ticks = 0
-
-            while waited < maxWaitNs {
-                if Task.isCancelled { return }
-                let stillValid = await MainActor.run {
-                    seekToken == self.progressiveSeekToken
-                        && generation == self.videoLoadGeneration
-                        && self.isPreviewPlaybackActive
-                }
-                guard stillValid else { return }
-
-                if let fullTarget = await MainActor.run(body: { self.activePreviewFullTargetURL }),
-                   FFmpegVideoFallback.isFullRemuxReady(at: fullTarget) {
-                    await MainActor.run {
-                        guard seekToken == self.progressiveSeekToken else { return }
-                        self.hideCompatibilityFailure()
-                        self.pendingStartTimeAfterLoad = CMTime(seconds: targetSec, preferredTimescale: 600)
-                        self.pendingResumePlayingAfterLoad = wasPlaying
-                        self.clearPreviewPlaybackState()
-                        self.fallbackConvertedOutputPaths.insert(fullTarget.path)
-                        PlaybackTrace.emit(String(
-                            format: "[DEBUG-fallback] progressive seek → full remux t=%.1fs waitedMs=%.0f",
-                            targetSec,
-                            Double(waited) / 1_000_000
-                        ))
-                        self.resolveAndAttach(
-                            playableURL: fullTarget,
-                            sourceURL: sourceURL,
-                            generation: generation
-                        )
-                    }
-                    return
-                }
-
-                // Duration probe is relatively expensive — only every ~1s.
-                ticks += 1
-                if ticks % 5 == 0 {
-                    let playable = FFmpegVideoFallback.remuxOutputDurationSec(at: previewURL) ?? 0
-                    if playable >= targetSec - 2 {
-                        await MainActor.run {
-                            guard seekToken == self.progressiveSeekToken else { return }
-                            self.hideCompatibilityFailure()
-                            self.activePlayableDurationSec = max(self.activePlayableDurationSec, playable)
-                            self.pendingStartTimeAfterLoad = CMTime(seconds: targetSec, preferredTimescale: 600)
-                            self.pendingResumePlayingAfterLoad = wasPlaying
-                            self.progressiveExtendInProgress = true
-                            PlaybackTrace.emit(String(
-                                format: "[DEBUG-fallback] progressive seek → preview extent t=%.1fs playable=%.1fs",
-                                targetSec,
-                                playable
-                            ))
-                            self.resolveAndAttach(
-                                playableURL: previewURL,
-                                sourceURL: sourceURL,
-                                generation: generation
-                            )
-                        }
-                        return
-                    }
-                    await MainActor.run {
-                        if playable > self.activePlayableDurationSec {
-                            self.activePlayableDurationSec = playable
-                        }
-                    }
-                }
-
-                try? await Task.sleep(nanoseconds: pollIntervalNs)
-                waited += pollIntervalNs
-            }
-
-            await MainActor.run {
-                guard seekToken == self.progressiveSeekToken else { return }
-                self.hideCompatibilityFailure()
-                self.showCompatibilityFailure("Seek target is not ready yet. Try again shortly.")
-            }
-        }
+        performIncompleteSeekWindow(to: targetSec)
     }
 
     @objc private func volumeSliderChanged() {
@@ -12626,14 +13555,21 @@ extension PlayerViewController {
             let d = session.durationSec
             durationSec = (d.isFinite && d > 0) ? d : nil
         } else {
-            currentSec = CMTimeGetSeconds(player.currentTime())
-            let itemDuration = player.currentItem.map { CMTimeGetSeconds($0.duration) }
-            if let itemDuration, itemDuration.isFinite, itemDuration > 0 {
-                durationSec = itemDuration
-            } else if let preview = activePreviewSourceDurationSec, preview > 0 {
+            let local = CMTimeGetSeconds(player.currentTime())
+            currentSec = activePreviewRefusesExtend
+                ? activeSeekWindowStartSec + (local.isFinite ? max(0, local) : 0)
+                : local
+            if activePreviewRefusesExtend, let preview = activePreviewSourceDurationSec, preview > 0 {
                 durationSec = preview
             } else {
-                durationSec = nil
+                let itemDuration = player.currentItem.map { CMTimeGetSeconds($0.duration) }
+                if let itemDuration, itemDuration.isFinite, itemDuration > 0 {
+                    durationSec = itemDuration
+                } else if let preview = activePreviewSourceDurationSec, preview > 0 {
+                    durationSec = preview
+                } else {
+                    durationSec = nil
+                }
             }
         }
         guard currentSec.isFinite, currentSec >= 0 else { return }
@@ -12669,21 +13605,35 @@ extension PlayerViewController {
     func commandSeek(bySeconds seconds: Double) {
         guard activeMediaKind == .video else { return }
         noteTransportChromeActivity()
-        let current: Double
+        let local: Double
         if mpvBackendActive, let session = activeSession {
-            current = session.currentTimeSec
+            local = session.currentTimeSec
         } else {
-            current = CMTimeGetSeconds(player.currentTime())
+            local = CMTimeGetSeconds(player.currentTime())
         }
-        guard current.isFinite else { return }
+        guard local.isFinite else { return }
         let maxSec = max(seekSlider.maxValue, 0)
-        let targetSec = min(max(current + seconds, 0), maxSec > 0 ? maxSec : .greatestFiniteMagnitude)
-        performCooperativeSeek(to: CMTime(seconds: targetSec, preferredTimescale: 600))
+        let absoluteCurrent = activePreviewRefusesExtend
+            ? activeSeekWindowStartSec + local
+            : local
+        let absoluteTarget = min(
+            max(absoluteCurrent + seconds, 0),
+            maxSec > 0 ? maxSec : .greatestFiniteMagnitude
+        )
+        if activePreviewRefusesExtend {
+            handleIncompleteAbsoluteSeek(to: absoluteTarget)
+            return
+        }
+        performCooperativeSeek(to: CMTime(seconds: absoluteTarget, preferredTimescale: 600))
     }
 
     func commandSeekToStart() {
         guard activeMediaKind == .video else { return }
         noteTransportChromeActivity()
+        if activePreviewRefusesExtend, activeSeekWindowStartSec > 0.5 {
+            handleIncompleteAbsoluteSeek(to: 0)
+            return
+        }
         performCooperativeSeek(to: .zero)
     }
 
@@ -12692,6 +13642,10 @@ extension PlayerViewController {
         noteTransportChromeActivity()
         let end = seekSlider.maxValue
         guard end > 0 else { return }
+        if activePreviewRefusesExtend {
+            handleIncompleteAbsoluteSeek(to: end)
+            return
+        }
         performCooperativeSeek(to: CMTime(seconds: end, preferredTimescale: 600))
     }
 

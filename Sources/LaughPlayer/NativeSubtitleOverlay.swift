@@ -32,6 +32,13 @@ final class NativeSubtitleOverlay: NSObject {
     /// Italic runs of the displayed text, from markup the source track left in the cue body.
     private var italicRanges: [NSRange] = []
     private var lastStyledContainerHeight: CGFloat = -1
+    /// Secondary (dual) subtitles sit at the top edge so they never collide with the primary line.
+    private let anchorsToTop: Bool
+
+    init(anchorsToTop: Bool = false) {
+        self.anchorsToTop = anchorsToTop
+        super.init()
+    }
 
     func install(in host: NSView) {
         guard hostView !== host else { return }
@@ -76,7 +83,11 @@ final class NativeSubtitleOverlay: NSObject {
                 constant: 48
             )
             centerYConstraint = textField.centerYAnchor.constraint(equalTo: containerView.centerYAnchor)
-            bottomConstraint?.isActive = true
+            if anchorsToTop {
+                topConstraint?.isActive = true
+            } else {
+                bottomConstraint?.isActive = true
+            }
         }
         containerView.wantsLayer = true
         containerView.isHidden = true
@@ -161,6 +172,8 @@ final class NativeSubtitleOverlay: NSObject {
     }
 
     var hasAttachedItem: Bool { attachedItem != nil }
+
+    var displayedText: String { textField.stringValue }
 
     func applyVisualStyle(from store: SettingsStore) {
         let height = max(containerView.bounds.height, 1)
@@ -269,6 +282,14 @@ final class NativeSubtitleOverlay: NSObject {
     private func updateVerticalPosition(userPosition: Double) {
         topConstraint?.isActive = false
         centerYConstraint?.isActive = false
+
+        if anchorsToTop {
+            let height = max(containerView.bounds.height, 1)
+            bottomConstraint?.isActive = false
+            topConstraint?.constant = SubtitleAppearanceStyle.resolvedPositionEdgePadding(containerHeight: height)
+            topConstraint?.isActive = true
+            return
+        }
 
         let textHeight = max(
             textField.fittingSize.height,
