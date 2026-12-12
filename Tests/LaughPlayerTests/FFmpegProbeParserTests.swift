@@ -87,6 +87,18 @@ final class FFmpegProbeParserTests: XCTestCase {
         )
     }
 
+    func testProgressiveTextSubtitleIndicesPreferSDHOverForcedEnglish() {
+        let streams = [
+            FFmpegSubtitleStream(subtitleIndex: 0, language: "eng", title: "American English [Forced]", codec: "subrip"),
+            FFmpegSubtitleStream(subtitleIndex: 1, language: "eng", title: "American English [SDH]", codec: "subrip"),
+            FFmpegSubtitleStream(subtitleIndex: 2, language: "fra", title: "Français", codec: "subrip")
+        ]
+        XCTAssertEqual(
+            FFmpegProbeParser.progressiveTextSubtitleIndices(from: streams),
+            [1, 0, 2]
+        )
+    }
+
     func testIncompleteEAC3ProgressiveCapUsesContiguousHead() {
         // Without tip ceiling, head policy is duration × head × 0.70.
         let cap = FFmpegVideoFallback.progressiveDurationCapSec(

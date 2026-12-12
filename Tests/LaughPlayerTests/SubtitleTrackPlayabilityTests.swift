@@ -101,5 +101,30 @@ final class SubtitleTrackPlayabilityTests: XCTestCase {
         ]
         let preferred = SubtitleTrackPlayability.preferredDefault(in: tracks)
         XCTAssertEqual(preferred?.backendID, .mpv(trackID: 2))
+        XCTAssertEqual(SubtitleTrackPlayability.preferredDefaultIndex(in: tracks), 1)
+    }
+
+    func testPreferredDefaultSkipsBracketForcedForSDH() {
+        let tracks = [
+            SubtitleTrackInfo(
+                backendID: .avFoundation(optionIndex: 0),
+                displayIndex: 1,
+                language: "English",
+                title: "American English [Forced]",
+                codec: "subrip"
+            ),
+            SubtitleTrackInfo(
+                backendID: .avFoundation(optionIndex: 1),
+                displayIndex: 2,
+                language: "English",
+                title: "American English [SDH]",
+                codec: "subrip"
+            )
+        ]
+        let preferred = SubtitleTrackPlayability.preferredDefault(in: tracks)
+        XCTAssertEqual(preferred?.title, "American English [SDH]")
+        XCTAssertEqual(SubtitleTrackPlayability.preferredDefaultIndex(in: tracks), 1)
+        XCTAssertTrue(SubtitleTrackPlayability.isForced(tracks[0]))
+        XCTAssertFalse(SubtitleTrackPlayability.isForced(tracks[1]))
     }
 }

@@ -61,7 +61,14 @@ enum SubtitleTrackPlayability {
 
     static func isForced(_ track: SubtitleTrackInfo) -> Bool {
         let title = (track.title ?? "").lowercased()
-        return title.contains("forced") || title == "force" || title.hasPrefix("forced")
+        if title.contains("forced") || title == "force" || title.hasPrefix("forced") {
+            return true
+        }
+        // Common release naming: "American English [Forced]", "eng.forced".
+        if title.contains("[force]") || title.hasSuffix(".force") || title.contains(".forced") {
+            return true
+        }
+        return false
     }
 
     static func isEnglish(_ track: SubtitleTrackInfo) -> Bool {
@@ -70,6 +77,7 @@ enum SubtitleTrackPlayability {
     }
 
     /// Prefer full English dialogue over Forced / empty-looking first slots.
+    /// Forced-only tracks look "selected" but rarely paint cues — users then pick #2 (SDH).
     static func preferredDefault(in tracks: [SubtitleTrackInfo]) -> SubtitleTrackInfo? {
         let english = tracks.filter(isEnglish)
         if let full = english.first(where: { !isForced($0) }) {
@@ -82,5 +90,11 @@ enum SubtitleTrackPlayability {
             return full
         }
         return tracks.first
+    }
+
+    /// 0-based index into `tracks` for the preferred default, if any.
+    static func preferredDefaultIndex(in tracks: [SubtitleTrackInfo]) -> Int? {
+        guard let preferred = preferredDefault(in: tracks) else { return nil }
+        return tracks.firstIndex(of: preferred)
     }
 }

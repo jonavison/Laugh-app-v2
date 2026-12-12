@@ -225,4 +225,19 @@ final class IncompleteMediaProbeTests: XCTestCase {
             XCTAssertEqual(args[tIdx + 1], "45.000")
         }
     }
+
+    func testAccurateSeekWindowRemuxPlacesSsAfterInput() {
+        let args = FFmpegVideoFallback.seekWindowRemuxArgumentsForTests(
+            inputPath: "/tmp/in.mkv",
+            outputPath: "/tmp/out.mp4",
+            startSec: 600,
+            durationSec: 45,
+            accurateSeek: true
+        )
+        guard let ssIdx = args.firstIndex(of: "-ss"), let iIdx = args.firstIndex(of: "-i") else {
+            return XCTFail("missing -ss or -i")
+        }
+        XCTAssertGreaterThan(ssIdx, iIdx, "accurate seek places -ss after -i")
+        XCTAssertEqual(args[ssIdx + 1], "600.000")
+    }
 }

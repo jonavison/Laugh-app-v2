@@ -4,7 +4,12 @@ import AppKit
 /// Renders legible subtitle text with user styling when AVPlayerLayer ignores `textStyleRules`.
 @MainActor
 final class NativeSubtitleOverlay: NSObject {
-    private let legibleOutput = AVPlayerItemLegibleOutput()
+    /// A fresh output per item (like PlaybackRenderMonitor). Reusing one across items raised
+    /// "-[AVPlayerItem addOutput:] Cannot attach an output that is already attached" when the
+    /// previous item was still tearing down (weak `attachedItem` already nil). AppKit swallowed
+    /// that Obj-C exception mid Swift task, leaving the main thread's current-task state dangling;
+    /// the next `MainActor.assumeIsolated` then crashed (EXC_BAD_ACCESS in isMainExecutor).
+    private var legibleOutput = AVPlayerItemLegibleOutput()
     private let containerView = SubtitleOverlayContainerView()
     private let textField: NSTextField = {
         let field = NSTextField(labelWithString: "")
@@ -29,6 +34,8 @@ final class NativeSubtitleOverlay: NSObject {
     /// Only hide AVPlayer's renderer after the overlay has received subtitle text.
     private var suppressesPlayerSubtitleRendering = false
     private var sidecarCues: [SidecarSubtitleCue] = []
+    /// When true, cue times are relative to the playing package (tip remux); otherwise absolute source media time.
+    private(set) var sidecarUsesPackageLocalTime = false
     /// Italic runs of the displayed text, from markup the source track left in the cue body.
     private var italicRanges: [NSRange] = []
     private var lastStyledContainerHeight: CGFloat = -1
@@ -106,13 +113,25 @@ final class NativeSubtitleOverlay: NSObject {
 
     var usesSidecarPlayback: Bool { !sidecarCues.isEmpty }
 
-    func loadSidecar(url: URL) {
+    func loadSidecar(url: URL, usesPackageLocalTime: Bool = false) {
         sidecarCues = SidecarSubtitleLoader.load(from: url)
+        loggedFirstCue = false
+        PlaybackTrace.emit("[DEBUG-subs] sidecar loaded cues=\(sidecarCues.count) file=\(url.lastPathComponent)")
+        sidecarUsesPackageLocalTime = usesPackageLocalTime
+        beginStyledCapture()
+    }
+
+    /// Cues supplied by a backend that reads them itself (NativeDemuxEngine text tracks).
+    /// Absolute media time; the list may grow as the demuxer reads ahead.
+    func setCues(_ cues: [SidecarSubtitleCue]) {
+        sidecarCues = cues
+        sidecarUsesPackageLocalTime = false
         beginStyledCapture()
     }
 
     func clearSidecar() {
         sidecarCues = []
+        sidecarUsesPackageLocalTime = false
         clearDisplayedText()
     }
 
@@ -234,6 +253,7 @@ final class NativeSubtitleOverlay: NSObject {
     }
 
     func detach() {
+        loggedFirstCue = false
         displaysSubtitles = false
         clearDisplayedText()
         clearSidecar()
@@ -254,7 +274,13 @@ final class NativeSubtitleOverlay: NSObject {
     }
 
     /// Strips inline markup the source track left in the cue body before it can draw as text.
+    private var loggedFirstCue = false
+
     private func setDisplayedText(_ raw: String) {
+        if !loggedFirstCue, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            loggedFirstCue = true
+            PlaybackTrace.emit("[DEBUG-subs] first cue shown: \(raw.prefix(60).replacingOccurrences(of: "\n", with: " / "))")
+        }
         let parsed = SubtitleMarkup.parse(raw)
         textField.stringValue = parsed.text
         italicRanges = parsed.italicRanges
@@ -266,9 +292,11 @@ final class NativeSubtitleOverlay: NSObject {
             return
         }
         detach()
-        legibleOutput.suppressesPlayerRendering = false
-        legibleOutput.setDelegate(self, queue: .main)
-        item.add(legibleOutput)
+        let output = AVPlayerItemLegibleOutput()
+        output.suppressesPlayerRendering = false
+        output.setDelegate(self, queue: .main)
+        legibleOutput = output
+        item.add(output)
         attachedItem = item
     }
 

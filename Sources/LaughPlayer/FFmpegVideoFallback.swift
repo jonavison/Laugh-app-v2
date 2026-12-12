@@ -159,6 +159,14 @@ enum FFmpegVideoFallback {
     private static var activeBackgroundFullRemux: ActiveRemux?
     private static var previewFullTargets: [URL: URL] = [:]
     private static var readyOutputPaths: Set<String> = []
+    /// Outputs that finished but were rejected as sparse (undownloaded source bytes).
+    private static var sparseRejectedOutputPaths: Set<String> = []
+
+    /// True when the last remux into `url` completed but was discarded as sparse — a
+    /// download-edge result, not a crash, so retrying immediately can't help.
+    static func lastRemuxWasRejectedSparse(at url: URL) -> Bool {
+        onProcessQueue { sparseRejectedOutputPaths.contains(url.path) }
+    }
     private static var remuxCache: [String: CacheEntry] = [:]
     /// Set when a remux completed but fps/payload looked like an incomplete torrent rip.
     private static var lastFailureIndicatesIncomplete = false
@@ -356,6 +364,17 @@ enum FFmpegVideoFallback {
         return FFmpegProbeParser.parseSubtitleCodecs(from: stderr)
     }
 
+    /// One ffmpeg probe for everything the progressive stream needs (each probe costs ~0.1–0.2s).
+    static func probeStreamSource(
+        for inputURL: URL
+    ) -> (durationSec: Double?, audioCodec: String?, subtitles: [FFmpegSubtitleStream]) {
+        guard isAvailable() else { return (nil, nil, []) }
+        let stderr = runCapturingStderr(arguments: ["-hide_banner", "-i", inputURL.path])
+        let summary = FFmpegProbeParser.parse(stderr)
+        PlaybackTrace.emit("[DEBUG-format] \(summary.logLine) file=\(inputURL.lastPathComponent)")
+        return (summary.durationSec, summary.audioCodec, FFmpegProbeParser.parseSubtitleStreams(from: stderr))
+    }
+
     static func probeSubtitleStreams(for inputURL: URL) -> [FFmpegSubtitleStream] {
         guard isAvailable() else { return [] }
         let stderr = runCapturingStderr(arguments: ["-hide_banner", "-i", inputURL.path])
@@ -396,6 +415,13 @@ enum FFmpegVideoFallback {
             }
         }
         return nil
+    }
+
+    /// Video stream-copy args (+ hvc1/avc1 tag) for the progressive HLS stream.
+    static func streamVideoCopyArguments(for inputURL: URL) -> [String] {
+        var args: [String] = []
+        appendVideoCopyOptions(to: &args, inputURL: inputURL, transcodeAudio: true)
+        return args
     }
 
     private static func appendVideoCopyOptions(to args: inout [String], inputURL: URL, transcodeAudio: Bool) {
@@ -503,7 +529,7 @@ enum FFmpegVideoFallback {
                 audioTranscodePreviewCapSec,
                 inputURL.lastPathComponent
             ))
-            _ = launchBackgroundFullRemux(inputURL: inputURL, outputURL: fullURL)
+            _ = launchBackgroundFullRemux(inputURL: inputURL, outputURL: fullURL, urgent: true)
             if waitUntilBackgroundFullRemuxReady(outputURL: fullURL, timeoutSec: 180) {
                 storeCache(inputURL: inputURL, outputURL: fullURL)
                 return .cacheHit(fullURL)
@@ -519,7 +545,7 @@ enum FFmpegVideoFallback {
             return .progressivePreview(preview: previewURL, fullTarget: fullURL)
         }
         guard fullyReady else { return .failed }
-        _ = launchBackgroundFullRemux(inputURL: inputURL, outputURL: fullURL)
+        _ = launchBackgroundFullRemux(inputURL: inputURL, outputURL: fullURL, urgent: true)
         if waitUntilBackgroundFullRemuxReady(outputURL: fullURL, timeoutSec: 180) {
             storeCache(inputURL: inputURL, outputURL: fullURL)
             return .cacheHit(fullURL)
@@ -759,12 +785,14 @@ enum FFmpegVideoFallback {
                         "[DEBUG-fallback] incomplete tip/seek not ready (sparse fps/payload) path=\(name)"
                     )
                     try? FileManager.default.removeItem(at: outputURL)
+                    _ = onProcessQueue { sparseRejectedOutputPaths.insert(outputURL.path) }
                     return
                 }
             }
 
             _ = onProcessQueue {
                 readyOutputPaths.insert(outputURL.path)
+                sparseRejectedOutputPaths.remove(outputURL.path)
             }
             return
         }
@@ -796,7 +824,10 @@ enum FFmpegVideoFallback {
     }
 
     @discardableResult
-    private static func launchBackgroundFullRemux(inputURL: URL, outputURL: URL) -> Bool {
+    /// `urgent`: the user is waiting on this output (blocking open). Run at user-initiated
+    /// priority with all threads and skip `+faststart` (a second full rewrite of the file;
+    /// local AVPlayer playback does not need moov up front). 16.5s → ~4s on a 4.3GB MKV.
+    private static func launchBackgroundFullRemux(inputURL: URL, outputURL: URL, urgent: Bool = false) -> Bool {
         guard sourceReadyForFullRemux(inputURL) else {
             PlaybackTrace.emit(
                 "[DEBUG-fallback] skip background remux — source still downloading path=\(inputURL.lastPathComponent)"
@@ -846,16 +877,18 @@ enum FFmpegVideoFallback {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: bundled)
         // Keep tip / progressive picture smooth: background remux must not starve AVPlayer I/O.
-        process.qualityOfService = .background
+        // Nothing is playing yet when the user is blocked on it, so then go full speed.
+        process.qualityOfService = urgent ? .userInitiated : .background
         let strategy = fullRemuxStrategy(for: inputURL)
         process.arguments = remuxArguments(
             inputURL: inputURL,
             outputURL: outputURL,
             fragmented: false,
             strategy: strategy,
-            limitThreads: true
+            limitThreads: !urgent,
+            faststart: !urgent
         )
-        PlaybackTrace.emit("[DEBUG-fallback] background full remux strategy=\(strategy.rawValue) qos=background output=\(outputURL.path)")
+        PlaybackTrace.emit("[DEBUG-fallback] background full remux strategy=\(strategy.rawValue) qos=\(urgent ? "userInitiated" : "background") output=\(outputURL.path)")
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
 
@@ -1074,13 +1107,31 @@ enum FFmpegVideoFallback {
             )
             return .cacheHit(outputURL)
         }
+        // Same window already cooking (e.g. prefetch rounded to this output) — reuse it.
+        // Must run before any delete: unlinking a running ffmpeg's output makes its
+        // +faststart pass fail ("Conversion failed!", 0 bytes).
+        let alreadyRunningSame = onProcessQueue { () -> Bool in
+            activeRemux?.outputURL == outputURL && activeRemux?.process.isRunning == true
+        }
+        if alreadyRunningSame {
+            PlaybackTrace.emit(String(
+                format: "[DEBUG-fallback] seek window join in-flight start=%.1fs out=%@",
+                clampedStart,
+                outputURL.lastPathComponent
+            ))
+            return .started(outputURL)
+        }
         try? FileManager.default.removeItem(at: outputURL)
+        _ = onProcessQueue { sparseRejectedOutputPaths.remove(outputURL.path) }
 
         guard let bundled = BundledCodecTools.ffmpegExecutablePath() else { return .failed }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: bundled)
         let strategy = progressivePreviewStrategy(for: inputURL)
         let windowDur = min(durationSec, max(15, sourceDurationSec - clampedStart))
+        let accurateSeek = IncompletePlaybackUpgrade.shouldUseAccurateSeekWindowRemux(
+            sourceIncomplete: IncompleteMediaProbe.looksLikeIncompleteDownload(at: inputURL)
+        )
         process.arguments = remuxArguments(
             inputURL: inputURL,
             outputURL: outputURL,
@@ -1088,12 +1139,14 @@ enum FFmpegVideoFallback {
             strategy: strategy,
             maxDurationSec: windowDur,
             seekStartSec: clampedStart,
-            limitThreads: true
+            limitThreads: true,
+            accurateSeek: accurateSeek
         )
         PlaybackTrace.emit(String(
-            format: "[DEBUG-fallback] seek window start=%.1fs dur=%.1fs strategy=%@ out=%@",
+            format: "[DEBUG-fallback] seek window start=%.1fs dur=%.1fs accurate=%@ strategy=%@ out=%@",
             clampedStart,
             windowDur,
+            accurateSeek.description,
             strategy.rawValue,
             outputURL.path
         ))
@@ -1124,13 +1177,6 @@ enum FFmpegVideoFallback {
             }
         }
 
-        // If the same seek-window output is already remuxing, reuse it.
-        let alreadyRunningSame = onProcessQueue { () -> Bool in
-            activeRemux?.outputURL == outputURL && activeRemux?.process.isRunning == true
-        }
-        if alreadyRunningSame {
-            return .started(outputURL)
-        }
         // Replace a different in-flight remux (tip or other window) so scrub isn't stuck.
         onProcessQueue {
             if let running = activeRemux?.process, running.isRunning {
@@ -1157,7 +1203,8 @@ enum FFmpegVideoFallback {
         inputPath: String,
         outputPath: String,
         startSec: Double,
-        durationSec: Double
+        durationSec: Double,
+        accurateSeek: Bool = false
     ) -> [String] {
         remuxArguments(
             inputURL: URL(fileURLWithPath: inputPath),
@@ -1166,7 +1213,8 @@ enum FFmpegVideoFallback {
             strategy: .progressivePreviewStereo,
             maxDurationSec: durationSec,
             seekStartSec: startSec,
-            limitThreads: true
+            limitThreads: true,
+            accurateSeek: accurateSeek
         )
     }
 
@@ -1177,7 +1225,9 @@ enum FFmpegVideoFallback {
         strategy: RemuxStrategy,
         maxDurationSec: Double? = nil,
         seekStartSec: Double? = nil,
-        limitThreads: Bool = false
+        limitThreads: Bool = false,
+        accurateSeek: Bool = false,
+        faststart: Bool = true
     ) -> [String] {
         var args = [
             "-y", "-nostdin",
@@ -1187,15 +1237,22 @@ enum FFmpegVideoFallback {
             // Cap decode/mux workers so a background full remux doesn't steal cores from AVPlayer.
             args += ["-threads", "2"]
         }
-        // Input seek before `-i` — fast for mid-file seek windows on incomplete sources.
-        if let seekStartSec, seekStartSec.isFinite, seekStartSec > 0.05 {
-            args += ["-ss", String(format: "%.3f", seekStartSec)]
+        let seek = (seekStartSec?.isFinite == true && (seekStartSec ?? 0) > 0.05)
+            ? seekStartSec
+            : nil
+        // Fast incomplete scrub: `-ss` before `-i` (keyframe). Complete-source scrub: `-ss`
+        // after `-i` so the window lands nearer the click.
+        if let seek, !accurateSeek {
+            args += ["-ss", String(format: "%.3f", seek)]
         }
         args += [
             "-i", inputURL.path,
             "-map", "0:v:0",
             "-map_chapters", "-1"
         ]
+        if let seek, accurateSeek {
+            args += ["-ss", String(format: "%.3f", seek)]
+        }
 
         if let maxDurationSec, maxDurationSec.isFinite, maxDurationSec > 1 {
             args += ["-t", String(format: "%.3f", maxDurationSec)]
@@ -1240,7 +1297,7 @@ enum FFmpegVideoFallback {
 
         if fragmented {
             args += ["-movflags", "frag_keyframe+empty_moov+default_base_moof"]
-        } else {
+        } else if faststart {
             args += ["-movflags", "+faststart"]
         }
         args.append(outputURL.path)

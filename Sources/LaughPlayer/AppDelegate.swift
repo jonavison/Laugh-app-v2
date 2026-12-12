@@ -18,6 +18,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         LaunchLog.emit("applicationDidFinishLaunching: begin")
+        // Streaming sessions left by a crash or kill (nothing is live at launch).
+        DispatchQueue.global(qos: .utility).async { ProgressiveHLSSession.removeOrphanedSessionFolders() }
         buildMainMenu()
         LaughSparkleUpdater.install(into: self)
 

@@ -11,7 +11,9 @@ enum ImmersiveWindowChrome {
         window.titleVisibility = .hidden
         window.styleMask.insert(.fullSizeContentView)
         window.isMovableByWindowBackground = true
-        setStandardButtonsHidden(true, on: window)
+        // Keep traffic lights permanently visible. Hiding/showing `standardWindowButton`
+        // on Tahoe rebuilds DesignLibrary chrome inside layout and SIGSEGVs.
+        setStandardButtonsHidden(false, on: window)
     }
 
     static func formattedTitle(playingName: String?) -> String {
@@ -47,16 +49,15 @@ enum ImmersiveWindowChrome {
     }
 
     static func applyFrostedPanelStyle(to effectView: NSView, leadingShadow: Bool) {
-        // Opaque plate — NSVisualEffectView on Tahoe crashes inside DesignLibrary during layout.
+        // Opaque plate matching the title-bar strip — never NSVisualEffectView
+        // (Tahoe DesignLibrary SIGSEGV during layout).
         effectView.wantsLayer = true
+        effectView.layer?.isOpaque = true
         effectView.layer?.cornerRadius = 0
         effectView.layer?.masksToBounds = false
         effectView.layer?.borderWidth = 0
         effectView.layer?.borderColor = nil
-        var fill = NSColor.windowBackgroundColor
-        effectView.effectiveAppearance.performAsCurrentDrawingAppearance {
-            fill = NSColor.windowBackgroundColor
-        }
+        let fill = LaughTheme.librarySidebarBackground(appearance: effectView.effectiveAppearance)
         effectView.layer?.backgroundColor = fill.cgColor
         if leadingShadow {
             effectView.layer?.shadowColor = NSColor.black.withAlphaComponent(0.22).cgColor
@@ -69,24 +70,18 @@ enum ImmersiveWindowChrome {
     }
 
     static func setTitleBarVisible(_ visible: Bool, playingName: String?, on window: NSWindow, animated: Bool) {
-        let title = formattedTitle(playingName: playingName)
-        let buttonsHidden = !visible
-        let titleVisible = visible
-        let alreadyApplied = window.title == title
-            && window.titleVisibility == (titleVisible ? .visible : .hidden)
-            && Self.standardButtonsHiddenState(on: window) == buttonsHidden
-        if alreadyApplied { return }
-
-        window.title = title
-        // Never animate. On Tahoe the group commits inside a nested layout pass and
-        // DesignLibrary's SwiftUI HStack SIGSEGVs (`swift_getObjectType`).
+        // Immersive “chrome visible” only updates the window title string + our opaque
+        // strip (caller). Never touch titleVisibility or traffic-light isHidden —
+        // both rebuild DesignLibrary on Tahoe during layout/fullscreen transitions.
+        _ = visible
         _ = animated
-        window.titleVisibility = titleVisible ? .visible : .hidden
-        setStandardButtonsHidden(buttonsHidden, on: window)
-    }
-
-    private static func standardButtonsHiddenState(on window: NSWindow) -> Bool {
-        window.standardWindowButton(.closeButton)?.isHidden ?? false
+        let title = formattedTitle(playingName: playingName)
+        if window.title != title {
+            window.title = title
+        }
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
     }
 
 }
@@ -94,11 +89,13 @@ enum ImmersiveWindowChrome {
 /// Info / Edits panel chrome — never starts a window drag under immersive background-move.
 final class ImmersivePanelVisualEffectView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
+    override var isOpaque: Bool { false }
 }
 
 /// Fill / plate views inside immersive side panels.
 final class ImmersivePanelFillView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
+    override var isOpaque: Bool { false }
 }
 
 /// Stacks inside Info / Edits — empty gaps must not drag the window.
