@@ -303,7 +303,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             modifiers: [.command, .option]
         ))
         menu.addItem(menuItem(title: "Toggle Full Screen", action: #selector(toggleFullScreen), key: "f", modifiers: [.command, .control]))
-        menu.addItem(menuItem(title: "Show Playback Debug Info", action: #selector(showPlaybackDebugInfo), key: "D", modifiers: [.command, .shift]))
+        if LaughDevRuntime.isDevApp {
+            menu.addItem(menuItem(
+                title: "Playback Stats Overlay",
+                action: #selector(togglePlaybackStatsOverlay),
+                key: "d",
+                modifiers: [.command, .shift]
+            ))
+        } else {
+            menu.addItem(menuItem(title: "Show Playback Debug Info", action: #selector(showPlaybackDebugInfo), key: "D", modifiers: [.command, .shift]))
+        }
         return menu
     }
 
@@ -418,6 +427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     }
 
     @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(togglePlaybackStatsOverlay) {
+            menuItem.state = windowController?.isPlaybackStatsOverlayVisible == true ? .on : .off
+            return LaughDevRuntime.isDevApp
+        }
         guard menuItem.action == #selector(commandToggleSlideshow) else {
             return responds(to: menuItem.action)
         }
@@ -440,6 +453,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
 
     @objc private func showPlaybackDebugInfo() {
         windowController?.showDebugInfoPanel()
+    }
+
+    @objc private func togglePlaybackStatsOverlay() {
+        windowController?.togglePlaybackStatsOverlay()
     }
 
     @objc private func showKeyboardShortcuts() {

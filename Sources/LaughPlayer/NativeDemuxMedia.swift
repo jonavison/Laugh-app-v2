@@ -302,13 +302,26 @@ enum NativeDemuxFormats {
         return sb
     }
 
-    static func audioSample(_ p: NativeDemuxPacket, _ s: NativeDemuxStream, _ fd: CMAudioFormatDescription) -> CMSampleBuffer? {
-        guard let pts = p.pts, !p.data.isEmpty, let bb = blockBuffer(p.data) else { return nil }
+    static func audioFramesPerPacket(_ s: NativeDemuxStream) -> Int {
+        switch s.codec {
+        case "ac3", "eac3": return 1536
+        default: return 1024
+        }
+    }
+
+    /// Presentation time must abut sample-accurately. Matroska 1 ms audio tb rounds AAC
+    /// 1024/48000 s to 21/22 ms; those gaps make AVSampleBufferAudioRenderer crackle.
+    static func audioSample(
+        _ p: NativeDemuxPacket,
+        _ fd: CMAudioFormatDescription,
+        presentationTime: CMTime
+    ) -> CMSampleBuffer? {
+        guard !p.data.isEmpty, let bb = blockBuffer(p.data) else { return nil }
         var desc = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(p.data.count))
         var sb: CMSampleBuffer?
         let status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
             allocator: nil, dataBuffer: bb, formatDescription: fd, sampleCount: 1,
-            presentationTimeStamp: s.time(pts), packetDescriptions: &desc, sampleBufferOut: &sb
+            presentationTimeStamp: presentationTime, packetDescriptions: &desc, sampleBufferOut: &sb
         )
         return status == noErr ? sb : nil
     }

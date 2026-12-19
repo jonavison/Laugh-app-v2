@@ -201,6 +201,12 @@ final class MainWindowController: NSWindowController {
         alert.addButton(withTitle: "OK")
         alert.runModal()
     }
+
+    var isPlaybackStatsOverlayVisible: Bool { playerViewController.isPlaybackStatsOverlayVisible }
+
+    func togglePlaybackStatsOverlay() {
+        playerViewController.togglePlaybackStatsOverlay()
+    }
 }
 
 extension MainWindowController: NSWindowDelegate {

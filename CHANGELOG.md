@@ -6,6 +6,17 @@ Marketing versions use **pre-1.0** semver (`0.y.z`) until LaughPlayer is product
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-19
+
+### Added
+- Native demux engine for complete Matroska (HEVC/H.264 + AAC/AC-3): open and seek without remux or temp files.
+- DevLaughPlayer-only playback stats overlay (⌘⇧D): live fps, Apple drops, CoreMedia drop/late/evict/glass, and a 4-line error strip. Never shown in the shipped `com.laughplayer.app` build.
+
+### Fixed
+- Native AAC 5.1 no longer crackles: audio uses sample-accurate PTS; video stays on container PTS so the picture does not judder.
+- Fallout-style MKVs with dozens of subtitle tracks no longer stall demux — only preferred/forced text tracks are read on the open path.
+- Native A/V soak tooling (`pnpm run av:watch`) fails on CoreMedia late/evict/short-glass, not only Apple’s flat `dropped=` counter.
+
 ## [0.13.0] - 2026-10-19
 
 ### Added

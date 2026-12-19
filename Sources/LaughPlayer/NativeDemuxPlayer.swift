@@ -12,6 +12,9 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
     var onPauseChanged: ((Bool) -> Void)?
     var onPlaybackEnded: (() -> Void)?
     var onReady: (() -> Void)?
+    /// When true, sample Apple frame metrics ~4 Hz for the DevLaughPlayer HUD.
+    var liveStatsEnabled = false
+    private(set) var latestLiveSnapshot: DevPlaybackSnapshot?
 
     let backendName = "native"
     let supportsPlaybackEQ = false
@@ -62,6 +65,15 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
     private var displayableEnqueued = false
     private var lastVideoEnd = 0.0
     private var seekWall = 0.0
+    /// feedQueue-only continuous AAC PTS (N×1024/sampleRate). Container 1 ms tb gaps crackle.
+    /// Video stays on container PTS — shifting picture by audio drift caused visible judder
+    /// (CoreMedia on-glass 8.3 ms instead of 41.7 ms) even when Apple's dropped= looked flat.
+    private var audioOutputPTS: CMTime?
+    private var audioOutputTimescale: CMTimeScale = 48_000
+    private var audioOutputFramesPerPacket: CMTimeValue = 1024
+    /// samplePTS − containerPTS (seconds). Logged only; not applied to video.
+    private var audioClockDriftSec = 0.0
+    private var audioPacketsEnqueued = 0
 
     private var embeddedCues: [Int: [SidecarSubtitleCue]] = [:]
     private var embeddedCueKeys: [Int: Set<Int64>] = [:]
@@ -87,8 +99,17 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
     private var videoDecodeFailures = 0
     private var flushRequests = 0
     private var observers: [NSObjectProtocol] = []
+    private var mediaName = ""
+    private var lastMetricFrames = 0
+    private var lastMetricDropped = 0
+    private var lastMetricCorrupted = 0
+    private var lastMetricWall = 0.0
+    private var lastFPS = 0.0
 
     private let feedQueue = DispatchQueue(label: "laugh.native.feed", qos: .userInteractive)
+    /// Serial cue parse off the demux thread — Fallout ships ~37 text tracks; sync storeCue
+    /// there stalled HEVC reads and showed up as climbing dropped frames.
+    private let subtitleQueue = DispatchQueue(label: "laugh.native.subs", qos: .utility)
 
     init() {
         audio.audioTimePitchAlgorithm = .spectral
@@ -119,7 +140,10 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
 
     func load(url: URL, hostView: MpvRenderHostView, completion: @escaping @MainActor (MpvPlaybackController.LoadResult) -> Void) {
         let started = CFAbsoluteTimeGetCurrent()
-        locked { terminated = false }
+        locked {
+            terminated = false
+            mediaName = url.lastPathComponent
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let result: Result<(NativeDemuxer, NativeDemuxStream, CMVideoFormatDescription), Error> = Result {
@@ -159,11 +183,19 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
         let audioFmt = audioChoice.flatMap(NativeDemuxFormats.audio)
         let textSubs = demux.streams.filter(\.isTextSubtitle)
         let forced = textSubs.first { $0.isForced && $0.language == audioChoice?.language }
+        // Only demux selected/forced text tracks. Fallout ships ~37 SRTs; parsing all of them
+        // on the demux path correlated with a drop drip after ~10 min of clean playback.
+        let preferredCodes = NativeDemuxTrackChoice.preferredLanguageCodes
+        let preferredSub = textSubs.first(where: { preferredCodes.contains($0.language) && !$0.isForced })
+            ?? textSubs.first(where: { preferredCodes.contains($0.language) })
+        var initialSubIndices = Set<Int>()
+        if let forced { initialSubIndices.insert(forced.index) }
+        if let preferredSub { initialSubIndices.insert(preferredSub.index) }
         let pump = NativePacketPump(
             demux: demux,
             videoIndex: videoInfo.index,
             audioIndex: audioFmt == nil ? nil : audioChoice?.index,
-            subtitleIndices: Set(textSubs.map(\.index))
+            subtitleIndices: initialSubIndices
         )
         locked {
             self.demux = demux
@@ -180,9 +212,18 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
             embeddedCues = [:]
             embeddedCueKeys = [:]
             externalSubs = []
-            primarySubID = forced?.index
+            primarySubID = forced?.index ?? preferredSub?.index
             secondarySubID = nil
             cueVersion += 1
+        }
+        if let audioChoice {
+            audioOutputTimescale = CMTimeScale(max(1, audioChoice.raw.sample_rate))
+            audioOutputFramesPerPacket = CMTimeValue(NativeDemuxFormats.audioFramesPerPacket(audioChoice))
+        }
+        audioOutputPTS = nil
+        locked {
+            audioClockDriftSec = 0
+            audioPacketsEnqueued = 0
         }
 
         displayView.wantsLayer = true
@@ -206,6 +247,12 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
 
         videoDecodeFailures = 0
         flushRequests = 0
+        lastMetricFrames = 0
+        lastMetricDropped = 0
+        lastMetricCorrupted = 0
+        lastMetricWall = 0
+        lastFPS = 0
+        latestLiveSnapshot = nil
         sync.setRate(0, time: .zero)
         sync.addRenderer(video)
         audioAttached = audioFmt != nil
@@ -214,21 +261,31 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
         observers.append(NotificationCenter.default.addObserver(
             forName: AVSampleBufferVideoRenderer.didFailToDecodeNotification, object: video, queue: .main
         ) { [weak self] note in
-            self?.videoDecodeFailures += 1
-            let error = note.userInfo?[AVSampleBufferVideoRenderer.didFailToDecodeNotificationErrorKey]
-            PlaybackTrace.emit("[DEBUG-native] video decode failed: \(String(describing: error))")
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.videoDecodeFailures += 1
+                let error = note.userInfo?[AVSampleBufferVideoRenderer.didFailToDecodeNotificationErrorKey]
+                PlaybackTrace.emit("[DEBUG-native] video decode failed: \(String(describing: error))")
+                self.logPerformance(note: "decode failed: \(String(describing: error))", forcePersist: true)
+            }
         })
         observers.append(NotificationCenter.default.addObserver(
             forName: AVSampleBufferVideoRenderer.requiresFlushToResumeDecodingDidChangeNotification, object: video, queue: .main
         ) { [weak self] _ in
-            guard let self, self.video.requiresFlushToResumeDecoding else { return }
-            self.flushRequests += 1
-            PlaybackTrace.emit("[DEBUG-native] decoder requires flush; re-seeking")
-            self.startSeek(self.currentTimeSec())
+            MainActor.assumeIsolated {
+                guard let self, self.video.requiresFlushToResumeDecoding else { return }
+                self.flushRequests += 1
+                PlaybackTrace.emit("[DEBUG-native] decoder requires flush; re-seeking")
+                self.logPerformance(note: "decoder flush", forcePersist: true)
+                self.startSeek(self.currentTimeSec())
+            }
         })
 
         pump.onData = { [weak self] in self?.feedQueue.async { self?.feed() } }
-        pump.onSubtitle = { [weak self] packet in self?.storeCue(packet) }
+        pump.onSubtitle = { [weak self] packet in
+            guard let self else { return }
+            self.subtitleQueue.async { self.storeCue(packet) }
+        }
         video.requestMediaDataWhenReady(on: feedQueue) { [weak self] in self?.feed() }
         audio.requestMediaDataWhenReady(on: feedQueue) { [weak self] in self?.feed() }
         pump.start()
@@ -280,6 +337,8 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
         guard let pump = locked({ self.pump }) else { return }
         let (vs, vfd, target) = locked { (videoStream, videoFormat, self.target) }
         guard let vs, let vfd else { return }
+
+        // Video first — keep the HEVC queue fed; audio is budget-capped below.
         while video.isReadyForMoreMediaData, let p = pump.popVideo() {
             guard let pts = p.pts else { continue }
             let start = vs.seconds(pts)
@@ -293,15 +352,31 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
                 lastVideoEnd = max(lastVideoEnd, end)
             }
         }
+
         let (aStream, afd) = locked { (audioStream, audioFormat) }
         guard let aStream, let afd else { return }
-        while audio.isReadyForMoreMediaData, let p = pump.popAudio() {
-            guard let pts = p.pts, p.stream == aStream.index else { continue }
-            let end = aStream.seconds(pts + p.duration)
-            if end <= target { continue }
-            guard let sb = NativeDemuxFormats.audioSample(p, aStream, afd) else { continue }
+        var audioBudget = 32
+        while audioBudget > 0, audio.isReadyForMoreMediaData, let p = pump.popAudio() {
+            audioBudget -= 1
+            guard let containerPTS = p.pts, p.stream == aStream.index else { continue }
+            let containerEnd = aStream.seconds(containerPTS + max(p.duration, 0))
+            if containerEnd <= target { continue }
+            let containerSec = aStream.seconds(containerPTS)
+            if audioOutputPTS == nil {
+                let containerSamples = Int64((containerSec * Double(audioOutputTimescale)).rounded())
+                audioOutputPTS = CMTime(value: max(0, containerSamples), timescale: audioOutputTimescale)
+            }
+            guard var pts = audioOutputPTS else { continue }
+            guard let sb = NativeDemuxFormats.audioSample(p, afd, presentationTime: pts) else { continue }
             audio.enqueue(sb)
-            locked { audioEnqueuedEnd = max(audioEnqueuedEnd, end) }
+            let drift = CMTimeGetSeconds(pts) - containerSec
+            pts = pts + CMTime(value: audioOutputFramesPerPacket, timescale: audioOutputTimescale)
+            audioOutputPTS = pts
+            locked {
+                audioClockDriftSec = drift
+                audioPacketsEnqueued += 1
+                audioEnqueuedEnd = max(audioEnqueuedEnd, CMTimeGetSeconds(pts))
+            }
         }
     }
 
@@ -375,7 +450,10 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
             pump.seek(t)
             video.flush()
             audio.flush()
+            audioOutputPTS = nil
             locked {
+                audioClockDriftSec = 0
+                audioPacketsEnqueued = 0
                 audioEnqueuedEnd = -.infinity
                 displayableEnqueued = false
                 lastVideoEnd = t
@@ -504,20 +582,88 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
         }
         if tickCount % 4 == 0 { updateSubtitles() }
         if tickCount % 16 == 0 { onTimeUpdate?(currentTimeSec(), durationSec()) }
-        if tickCount % 2000 == 0 { logPerformance() }
+        // Default ~30s (2000×15ms). HUD ~4 Hz. LAUGH_NATIVE_AV_TRACE=1 → ~2s.
+        let trace = ProcessInfo.processInfo.environment["LAUGH_NATIVE_AV_TRACE"] == "1"
+        let perfEvery = liveStatsEnabled ? 16 : (trace ? 133 : 2000)
+        if tickCount % perfEvery == 0 { logPerformance() }
         if tickCount % 64 == 0, audio.status == .failed, !reportedAudioFailure {
             reportedAudioFailure = true
             PlaybackTrace.emit("[DEBUG-native] audio renderer failed: \(String(describing: audio.error))")
+            logPerformance(note: "audio renderer failed", forcePersist: true)
         }
     }
 
     @MainActor
-    private func logPerformance() {
-        video.loadVideoPerformanceMetrics { metrics in
-            guard let metrics else { return }
-            PlaybackTrace.emit(
-                "[DEBUG-native] frames=\(metrics.totalNumberOfFrames) dropped=\(metrics.numberOfDroppedFrames) corrupted=\(metrics.numberOfCorruptedFrames)"
+    private func logPerformance(note: String? = nil, forcePersist: Bool = false) {
+        let (driftMs, audioPackets, name) = locked {
+            (audioClockDriftSec * 1000, audioPacketsEnqueued, mediaName)
+        }
+        let depths = locked { pump?.queueDepths() } ?? (video: -1, audio: -1)
+        let audioStatus: String
+        switch audio.status {
+        case .rendering: audioStatus = "rendering"
+        case .failed: audioStatus = "failed"
+        default: audioStatus = "unknown"
+        }
+        let time = currentTimeSec()
+        let decodeFailures = videoDecodeFailures
+        let flushes = flushRequests
+        let trace = ProcessInfo.processInfo.environment["LAUGH_NATIVE_AV_TRACE"] == "1"
+        video.loadVideoPerformanceMetrics { [weak self] metrics in
+            guard let self else { return }
+            let frames = metrics?.totalNumberOfFrames ?? self.lastMetricFrames
+            let dropped = metrics?.numberOfDroppedFrames ?? self.lastMetricDropped
+            let corrupted = metrics?.numberOfCorruptedFrames ?? self.lastMetricCorrupted
+            let wall = CFAbsoluteTimeGetCurrent()
+            if self.lastMetricWall > 0, frames >= self.lastMetricFrames {
+                let dt = wall - self.lastMetricWall
+                let df = frames - self.lastMetricFrames
+                if dt > 0.05, df >= 0 {
+                    self.lastFPS = Double(df) / dt
+                }
+            }
+            let droppedDelta = max(0, dropped - self.lastMetricDropped)
+            self.lastMetricFrames = frames
+            self.lastMetricDropped = dropped
+            self.lastMetricCorrupted = corrupted
+            self.lastMetricWall = wall
+            let iso = ISO8601DateFormatter().string(from: Date())
+            var snap = DevPlaybackSnapshot(
+                wallISO: iso,
+                backend: self.backendName,
+                file: name,
+                timeSec: time,
+                fps: self.lastFPS,
+                frames: frames,
+                dropped: dropped,
+                droppedDelta: droppedDelta,
+                corrupted: corrupted,
+                audio: audioStatus,
+                audioDriftMs: driftMs,
+                videoQueue: depths.video,
+                audioQueue: depths.audio,
+                decodeFailures: decodeFailures,
+                flushRequests: flushes,
+                stalls: 0,
+                note: note
             )
+            if LaughDevRuntime.isDevApp {
+                snap.applyCoreMedia(DevCoreMediaSampler.latest)
+            }
+            self.latestLiveSnapshot = snap
+            let shouldTrace = trace || note != nil || droppedDelta > 0 || audioStatus == "failed" || snap.cmDropped > 0 || snap.cmLate > 0
+            if shouldTrace {
+                PlaybackTrace.emit(
+                    "[DEBUG-native] frames=\(frames) dropped=\(dropped) corrupted=\(corrupted) audioDriftMs=\(String(format: "%.1f", driftMs)) audioPkts=\(audioPackets) vQ=\(depths.video) aQ=\(depths.audio) audio=\(audioStatus)"
+                )
+            }
+            if LaughDevRuntime.isDevApp {
+                DevPlaybackStatsJournal.record(snap, forcePersist: forcePersist)
+            }
+            if audioStatus == "failed", !self.reportedAudioFailure {
+                self.reportedAudioFailure = true
+                PlaybackTrace.emit("[DEBUG-native] audio renderer failed: \(String(describing: self.audio.error))")
+            }
         }
     }
 
@@ -633,12 +779,26 @@ final class NativeDemuxPlayer: AlternatePlaybackBackend, @unchecked Sendable {
     }
 
     func setSubtitleTrackID(_ trackID: Int, secondary: Bool) -> Bool {
-        locked { () -> Bool in
-            guard cuesLocked(trackID) != nil else { return false }
+        let (ok, needsSeek) = locked { () -> (Bool, Bool) in
+            let embedded = trackID < Self.externalIDBase
+            if embedded {
+                // Enable demux for this track if it was skipped at open (we only preload preferred).
+                var indices = Set<Int>()
+                if let p = primarySubID, p < Self.externalIDBase { indices.insert(p) }
+                if let s = secondarySubID, s < Self.externalIDBase { indices.insert(s) }
+                indices.insert(trackID)
+                pump?.setSubtitleIndices(indices)
+            }
+            let hasCues = cuesLocked(trackID) != nil
+            if !hasCues, !embedded { return (false, false) }
             if secondary { secondarySubID = trackID } else { primarySubID = trackID }
             cueVersion += 1
-            return true
+            return (true, embedded && !hasCues)
         }
+        if needsSeek {
+            onMain { [self] in startSeek(currentTimeSec()) }
+        }
+        return ok
     }
 
     func disableSubtitleTrack(secondary: Bool) -> Bool {
@@ -698,9 +858,10 @@ final class NativePacketPump: @unchecked Sendable {
     private var stopped = false
     private let videoIndex: Int
     private var audioIndex: Int?
-    private let subtitleIndices: Set<Int>
+    private var subtitleIndices: Set<Int>
     private let maxVideo = 240
-    private let maxAudio = 600
+    /// Keep audio shallow vs video so a continuously-fed AAC renderer cannot freeze demux.
+    private let maxAudio = 240
 
     var onData: (() -> Void)?
     var onSubtitle: ((NativeDemuxPacket) -> Void)?
@@ -710,6 +871,10 @@ final class NativePacketPump: @unchecked Sendable {
         self.videoIndex = videoIndex
         self.audioIndex = audioIndex
         self.subtitleIndices = subtitleIndices
+    }
+
+    func setSubtitleIndices(_ indices: Set<Int>) {
+        cond.lock(); subtitleIndices = indices; cond.signal(); cond.unlock()
     }
 
     func start() {
@@ -732,7 +897,9 @@ final class NativePacketPump: @unchecked Sendable {
     private func loop() {
         while true {
             cond.lock()
-            while !stopped, pendingSeek == nil, eof || videoQ.count >= maxVideo || audioQ.count >= maxAudio {
+            // Stall only when every active queue is full — never block HEVC on a full AAC queue.
+            while !stopped, pendingSeek == nil,
+                  eof || (videoQ.count >= maxVideo && (audioIndex == nil || audioQ.count >= maxAudio)) {
                 cond.wait()
             }
             if stopped { cond.unlock(); return }
@@ -748,12 +915,27 @@ final class NativePacketPump: @unchecked Sendable {
             let packet = demux.read()
             cond.lock()
             var subtitle: NativeDemuxPacket?
+            var enqueuedAV = false
             if readGeneration == generation {
                 if let packet {
                     if packet.stream == videoIndex {
-                        videoQ.append(packet)
+                        while !stopped, pendingSeek == nil, generation == readGeneration,
+                              videoQ.count >= maxVideo {
+                            cond.wait()
+                        }
+                        if !stopped, pendingSeek == nil, generation == readGeneration {
+                            videoQ.append(packet)
+                            enqueuedAV = true
+                        }
                     } else if packet.stream == audioIndex {
-                        audioQ.append(packet)
+                        while !stopped, pendingSeek == nil, generation == readGeneration,
+                              audioQ.count >= maxAudio {
+                            cond.wait()
+                        }
+                        if !stopped, pendingSeek == nil, generation == readGeneration {
+                            audioQ.append(packet)
+                            enqueuedAV = true
+                        }
                     } else if subtitleIndices.contains(packet.stream) {
                         subtitle = packet
                     }
@@ -763,7 +945,8 @@ final class NativePacketPump: @unchecked Sendable {
             }
             cond.unlock()
             if let subtitle { onSubtitle?(subtitle) }
-            onData?()
+            // Subtitle-only reads must not flood feedQueue (dozens of SRT tracks per cluster).
+            if enqueuedAV { onData?() }
         }
     }
 
@@ -783,6 +966,12 @@ final class NativePacketPump: @unchecked Sendable {
 
     func popVideo() -> NativeDemuxPacket? { pop(&videoQ) }
     func popAudio() -> NativeDemuxPacket? { pop(&audioQ) }
+
+    /// Snapshot for TRACE — empty videoQ while playing is an underrun risk.
+    func queueDepths() -> (video: Int, audio: Int) {
+        cond.lock(); defer { cond.unlock() }
+        return (videoQ.count, audioQ.count)
+    }
 
     private func pop(_ queue: inout [NativeDemuxPacket]) -> NativeDemuxPacket? {
         cond.lock(); defer { cond.unlock() }

@@ -50,6 +50,9 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
     private var activeSession: ActivePlaybackSession?
     private var mpvTimelineTimer: Timer?
     private let playerSurfaceView = PlayerSurfaceView()
+    private let devStatsOverlay = DevPlaybackStatsOverlay()
+    private var devStatsTimer: Timer?
+    private var lastAVPlayerDropped = 0
     private let queueDropZone = QueueDropZoneView()
     private let dragHostView = DragHostView()
     private let openButton = NSButton(title: "Open Media", target: nil, action: nil)
@@ -597,6 +600,10 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         nativeSubtitleOverlay.install(in: playerSurfaceView)
         nativeSecondarySubtitleOverlay.install(in: playerSurfaceView)
         installBitmapOverlayBlitViewIfNeeded()
+        if LaughDevRuntime.isDevApp {
+            installDevPlaybackStatsOverlayIfNeeded()
+            setPlaybackStatsOverlayVisible(DevPlaybackStatsOverlay.storedVisible)
+        }
         // Load the bundled FFmpeg off the main thread so the first native-engine open never waits on it.
         DispatchQueue.global(qos: .utility).async { _ = NativeDemuxRuntime.isAvailable }
         maybeStartNativeValidationHarness()
@@ -1780,10 +1787,21 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         }
         beginSecurityScopedAccess(for: sourceURL)
         detachCurrentPlayerItemObserver()
+        // Release the AVPlayer item we're leaving. Kept paused, a progressive-HLS item went on
+        // retrying its stopped local server (~every 5 s, then failed) and held its buffers and
+        // audio queue until the next AVPlayer file. Verified 2026-12-12: no Core Audio or
+        // Bluetooth disruption at the switch.
+        if player.currentItem != nil {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+        }
         committedPlayerItemID = nil
         lastPlaybackStartedItemID = nil
         activePlaybackFileURL = sourceURL
         mpvBackendActive = true
+        if LaughDevRuntime.isDevApp, isPlaybackStatsOverlayVisible {
+            setPlaybackStatsOverlayVisible(true)
+        }
         mpvPlaybackStarted = false
         activeSession = nil
         nativeSubtitleOverlay.setSuppressedForAlternateBackend(true)
@@ -1949,6 +1967,18 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
                     refusesExtend: { self.activePreviewRefusesExtend },
                     isMpv: { self.mpvBackendActive }
                 )
+            }
+            if #available(macOS 14.4, *) {
+                Task { @MainActor in
+                    await NativeAVSoakHarness.run(
+                        generation: generation,
+                        currentGeneration: { self.videoLoadGeneration },
+                        native: { self.alternateBackend as? NativeDemuxPlayer },
+                        backendName: { self.alternateBackend.backendName },
+                        isPlaying: { self.activeSession?.isPlaying == true },
+                        currentTimeSec: { self.activeSession?.currentTimeSec ?? 0 }
+                    )
+                }
             }
         }
         start()
@@ -3262,7 +3292,129 @@ final class PlayerViewController: NSViewController, MediaLibraryDelegate {
         """
     }
 
+    var isPlaybackStatsOverlayVisible: Bool {
+        LaughDevRuntime.isDevApp && !devStatsOverlay.isHidden
+    }
+
+    func togglePlaybackStatsOverlay() {
+        guard LaughDevRuntime.isDevApp else { return }
+        installDevPlaybackStatsOverlayIfNeeded()
+        setPlaybackStatsOverlayVisible(devStatsOverlay.isHidden)
+    }
+
+    func setPlaybackStatsOverlayVisible(_ visible: Bool) {
+        guard LaughDevRuntime.isDevApp else { return }
+        installDevPlaybackStatsOverlayIfNeeded()
+        DevPlaybackStatsOverlay.storedVisible = visible
+        devStatsOverlay.isHidden = !visible
+        if #available(macOS 14.4, *), let native = nativeDemuxEngine as? NativeDemuxPlayer {
+            native.liveStatsEnabled = visible && mpvBackendActive && alternateBackend === native
+        }
+        if visible {
+            startDevStatsTimer()
+            refreshDevPlaybackStats()
+        } else {
+            stopDevStatsTimer()
+        }
+    }
+
+    private func installDevPlaybackStatsOverlayIfNeeded() {
+        guard LaughDevRuntime.isDevApp else { return }
+        if devStatsOverlay.superview !== playerSurfaceView {
+            playerSurfaceView.addSubview(devStatsOverlay, positioned: .above, relativeTo: nil)
+            NSLayoutConstraint.activate([
+                devStatsOverlay.leadingAnchor.constraint(equalTo: playerSurfaceView.leadingAnchor, constant: 12),
+                devStatsOverlay.topAnchor.constraint(equalTo: playerSurfaceView.topAnchor, constant: 12),
+                devStatsOverlay.widthAnchor.constraint(lessThanOrEqualTo: playerSurfaceView.widthAnchor, constant: -24)
+            ])
+        }
+    }
+
+    private func startDevStatsTimer() {
+        guard devStatsTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshDevPlaybackStats() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        devStatsTimer = timer
+    }
+
+    private func stopDevStatsTimer() {
+        devStatsTimer?.invalidate()
+        devStatsTimer = nil
+    }
+
+    private func refreshDevPlaybackStats() {
+        guard LaughDevRuntime.isDevApp, !devStatsOverlay.isHidden else { return }
+        DevCoreMediaSampler.refreshIfNeeded()
+        let cm = DevCoreMediaSampler.latest
+        if #available(macOS 14.4, *),
+           mpvBackendActive,
+           let native = nativeDemuxEngine as? NativeDemuxPlayer,
+           alternateBackend === native {
+            native.liveStatsEnabled = true
+            if var snap = native.latestLiveSnapshot {
+                if snap.file.isEmpty {
+                    snap.file = (playbackSourceURL ?? currentMediaURL)?.lastPathComponent ?? ""
+                }
+                snap.applyCoreMedia(cm)
+                // Native already journals Apple metrics; re-record when CM is the only signal.
+                if cm.isBad { DevPlaybackStatsJournal.record(snap) }
+                devStatsOverlay.apply(snap)
+                return
+            }
+        }
+        var snap = avPlayerDevSnapshot()
+        snap.applyCoreMedia(cm)
+        DevPlaybackStatsJournal.record(snap)
+        devStatsOverlay.apply(snap)
+    }
+
+    private func avPlayerDevSnapshot() -> DevPlaybackSnapshot {
+        let item = player.currentItem
+        let event = item?.accessLog()?.events.last
+        let droppedRaw = event?.numberOfDroppedVideoFrames ?? -1
+        let dropped = droppedRaw >= 0 ? droppedRaw : 0
+        let stallsRaw = event?.numberOfStalls ?? -1
+        let stalls = stallsRaw >= 0 ? stallsRaw : 0
+        let nominal = item?.tracks
+            .compactMap { $0.assetTrack }
+            .first { $0.mediaType == .video }?
+            .nominalFrameRate ?? 0
+        let backend: String
+        if mpvBackendActive {
+            backend = alternateBackend.backendName
+        } else {
+            backend = "avplayer"
+        }
+        let time = mpvBackendActive
+            ? (activeSession?.currentTimeSec ?? 0)
+            : CMTimeGetSeconds(player.currentTime())
+        let delta = max(0, dropped - lastAVPlayerDropped)
+        lastAVPlayerDropped = dropped
+        return DevPlaybackSnapshot(
+            wallISO: ISO8601DateFormatter().string(from: Date()),
+            backend: backend,
+            file: (playbackSourceURL ?? currentMediaURL)?.lastPathComponent ?? "",
+            timeSec: time.isFinite ? time : 0,
+            fps: Double(nominal),
+            frames: 0,
+            dropped: dropped,
+            droppedDelta: delta,
+            corrupted: 0,
+            audio: lastAudioSummary.isEmpty ? "—" : lastAudioSummary,
+            audioDriftMs: 0,
+            videoQueue: -1,
+            audioQueue: -1,
+            decodeFailures: 0,
+            flushRequests: 0,
+            stalls: max(0, stalls),
+            note: nil
+        )
+    }
+
     deinit {
+        devStatsTimer?.invalidate()
         alternateBackend.terminate()
         mpvEngine.terminate()
         FFmpegVideoFallback.terminateRunningProcesses()
