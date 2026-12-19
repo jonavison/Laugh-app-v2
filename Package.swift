@@ -30,10 +30,21 @@ let package = Package(
                 .linkedFramework("CoreFoundation")
             ]
         ),
+        .target(
+            // dlopen shim over the bundled FFmpeg for NativeDemuxEngine (ADR 0007).
+            name: "LibavEmbed",
+            path: "Sources/LibavEmbed",
+            exclude: ["ffmpeg-include/README.md"],
+            publicHeadersPath: "include",
+            cSettings: [
+                .headerSearchPath("ffmpeg-include")
+            ]
+        ),
         .executableTarget(
             name: "LaughPlayer",
             dependencies: [
                 "LibmpvEmbed",
+                "LibavEmbed",
                 .product(name: "SAMKit", package: "SamKit"),
                 .product(name: "Sparkle", package: "Sparkle")
             ],

@@ -306,7 +306,9 @@ final class LibrarySidebarView: NSView, NSTableViewDelegate, NSTableViewDataSour
         switch sidebarRow {
         case .librarySeparator:
             return Metrics.librarySeparatorRowHeight
-        case .recentHeader, .favoritesHeader, .librarySectionHeader, .root, .recentItem:
+        case .recentItem:
+            return LaughTheme.Sidebar.MenuSubButton.rowHeight
+        case .recentHeader, .favoritesHeader, .librarySectionHeader, .root:
             return Metrics.rowHeight
         }
     }
@@ -408,7 +410,7 @@ final class LibrarySidebarView: NSView, NSTableViewDelegate, NSTableViewDataSour
             let cell = tableView.makeView(withIdentifier: SidebarListCell.reuseID, owner: self) as? SidebarListCell ?? SidebarListCell()
             cell.configure(
                 title: file.url.lastPathComponent,
-                style: .menuButton,
+                style: .menuSubButton,
                 toolTip: file.url.path,
                 symbol: LaughTheme.Sidebar.mediaKindSymbol(for: file.kind)
             )

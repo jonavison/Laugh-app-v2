@@ -62,10 +62,10 @@ final class AVPlayerPlaybackSession: ActivePlaybackSession {
 }
 
 final class MpvPlaybackSession: ActivePlaybackSession {
-    private let controller: MpvPlaybackController
+    private let controller: AlternatePlaybackBackend
     private var paused = true
 
-    init(controller: MpvPlaybackController) {
+    init(controller: AlternatePlaybackBackend) {
         self.controller = controller
         controller.onPauseChanged = { [weak self] pause in
             self?.paused = pause

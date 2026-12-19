@@ -330,7 +330,7 @@ final class ImageAdjustControls: NSObject {
             self?.pullFromSession()
         }
         // Capture construction defaults (= identity) before any session pull overwrites them.
-        installParameterResetDefaults()
+        allSliders.forEach { $0.captureParameterResetValue() }
         configureCurveAndHSLChrome()
         configureWhiteBalanceEyedropper()
         installSemanticTrackChrome()
@@ -339,7 +339,7 @@ final class ImageAdjustControls: NSObject {
             slider.controlSize = .small
             slider.target = self
             slider.action = #selector(sliderChanged(_:))
-            slider.toolTip = "Double-click the knob to reset"
+            slider.installDoubleClickReset()
         }
         for label in allValueLabels {
             label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
@@ -483,79 +483,6 @@ final class ImageAdjustControls: NSObject {
         } else {
             session?.replaceParameters(parametersFromSliders)
         }
-    }
-
-    /// Identity values for double-click-on-knob reset (Lightroom-style).
-    private func installParameterResetDefaults() {
-        let identity = ImageAdjustParameters.identity
-        exposureSlider.parameterResetValue = identity.exposure
-        brightnessSlider.parameterResetValue = identity.brightness
-        contrastSlider.parameterResetValue = identity.contrast
-        smartContrastSlider.parameterResetValue = identity.smartContrast
-        highlightsSlider.parameterResetValue = identity.highlights
-        shadowsSlider.parameterResetValue = identity.shadows
-        whitesSlider.parameterResetValue = identity.whites
-        blacksSlider.parameterResetValue = identity.blacks
-        saturationSlider.parameterResetValue = identity.saturation
-        vibranceSlider.parameterResetValue = identity.vibrance
-        hueSlider.parameterResetValue = identity.hue
-        temperatureSlider.parameterResetValue = identity.temperature
-        tintSlider.parameterResetValue = identity.tint
-        colorBalanceSlider.parameterResetValue = identity.colorBalance
-        splitHighlightSlider.parameterResetValue = identity.splitHighlight
-        splitShadowSlider.parameterResetValue = identity.splitShadow
-        splitAmountSlider.parameterResetValue = identity.splitAmount
-        dramaticSlider.parameterResetValue = identity.dramatic
-        moodSlider.parameterResetValue = identity.mood
-        matteSlider.parameterResetValue = identity.matte
-        glowSlider.parameterResetValue = identity.glow
-        glowRadiusSlider.parameterResetValue = identity.glowRadius
-        blurSlider.parameterResetValue = identity.blur
-        filmGrainSlider.parameterResetValue = identity.filmGrain
-        filmGrainSizeSlider.parameterResetValue = identity.filmGrainSize
-        mysticalSlider.parameterResetValue = identity.mystical
-        mysticalHazeSlider.parameterResetValue = identity.mysticalHaze
-        mysticalHueSlider.parameterResetValue = identity.mysticalHue
-        toningAmountSlider.parameterResetValue = identity.toningAmount
-        toningHighlightsSlider.parameterResetValue = identity.toningHighlights
-        toningShadowsSlider.parameterResetValue = identity.toningShadows
-        highKeySlider.parameterResetValue = identity.highKey
-        highKeySoftnessSlider.parameterResetValue = identity.highKeySoftness
-        supercontrastSlider.parameterResetValue = identity.supercontrast
-        supercontrastMidtonesSlider.parameterResetValue = identity.supercontrastMidtones
-        colorHarmonySlider.parameterResetValue = identity.colorHarmony
-        colorHarmonyBalanceSlider.parameterResetValue = identity.colorHarmonyBalance
-        sunraysSlider.parameterResetValue = identity.sunrays
-        sunraysLengthSlider.parameterResetValue = identity.sunraysLength
-        sunraysWarmthSlider.parameterResetValue = identity.sunraysWarmth
-        landscapeSlider.parameterResetValue = identity.landscape
-        landscapeFoliageSlider.parameterResetValue = identity.landscapeFoliage
-        landscapeSkySlider.parameterResetValue = identity.landscapeSky
-        blackAndWhiteSlider.parameterResetValue = identity.blackAndWhite
-        bwContrastSlider.parameterResetValue = identity.bwContrast
-        bwWarmthSlider.parameterResetValue = identity.bwWarmth
-        sharpnessSlider.parameterResetValue = identity.sharpness
-        sharpenRadiusSlider.parameterResetValue = identity.sharpenRadius
-        sharpenDetailSlider.parameterResetValue = identity.sharpenDetail
-        definitionSlider.parameterResetValue = identity.definition
-        structureSlider.parameterResetValue = identity.structure
-        denoiseSlider.parameterResetValue = identity.denoise
-        denoiseColorSlider.parameterResetValue = identity.denoiseColor
-        denoiseDetailSlider.parameterResetValue = identity.denoiseDetail
-        hslHueSlider.parameterResetValue = 0
-        hslSatSlider.parameterResetValue = 0
-        hslLumaSlider.parameterResetValue = 0
-        vignetteSlider.parameterResetValue = identity.vignette
-        vignetteMidpointSlider.parameterResetValue = identity.vignetteMidpoint
-        vignetteCenterXSlider.parameterResetValue = identity.vignetteCenterX
-        vignetteCenterYSlider.parameterResetValue = identity.vignetteCenterY
-        dodgeBurnSlider.parameterResetValue = identity.dodgeBurn
-        dodgeBurnRangeSlider.parameterResetValue = identity.dodgeBurnRange
-        dodgeBurnSoftnessSlider.parameterResetValue = identity.dodgeBurnSoftness
-        distortionSlider.parameterResetValue = identity.distortion
-        chromaticAberrationSlider.parameterResetValue = identity.chromaticAberration
-        defringePurpleSlider.parameterResetValue = identity.defringePurple
-        defringeGreenSlider.parameterResetValue = identity.defringeGreen
     }
 
     private func writeSliders(from parameters: ImageAdjustParameters) {

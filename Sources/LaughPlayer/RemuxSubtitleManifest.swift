@@ -89,3 +89,48 @@ extension SubtitleTrackCatalog {
         return manifest.entries[position]
     }
 }
+
+/// Where to demux an embedded text subtitle for the native SRT overlay path.
+enum NativeTextSubtitleExtractSource {
+    struct Resolution: Equatable {
+        let url: URL
+        /// 0-based subtitle stream index for `-map 0:s:N`.
+        let subtitleIndex: Int
+        /// True when cue times are relative to the playing package (tip remux), not absolute source media.
+        let usesPackageLocalTime: Bool
+    }
+
+    /// Prefers the original source + remux manifest index so cue times match IINA/mpv.
+    /// Falls back to the remux package (package-local cue times) when the source mapping is unknown.
+    static func resolve(
+        track: SubtitleTrackInfo,
+        nativeTracks: [SubtitleTrackInfo],
+        manifest: RemuxSubtitleManifest?,
+        sourceURL: URL?,
+        packageURL: URL?
+    ) -> Resolution? {
+        guard case .avFoundation = track.backendID else { return nil }
+        guard let position = nativeTracks.firstIndex(where: { $0.backendID == track.backendID }) else {
+            return nil
+        }
+        if let manifest,
+           let sourceURL,
+           let entry = SubtitleTrackCatalog.manifestEntry(
+            for: nativeTracks[position],
+            in: nativeTracks,
+            manifest: manifest
+           ) {
+            return Resolution(
+                url: sourceURL,
+                subtitleIndex: entry.sourceSubtitleIndex,
+                usesPackageLocalTime: false
+            )
+        }
+        guard let packageURL, packageURL.isFileURL else { return nil }
+        return Resolution(
+            url: packageURL,
+            subtitleIndex: position,
+            usesPackageLocalTime: true
+        )
+    }
+}

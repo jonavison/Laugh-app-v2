@@ -218,6 +218,14 @@ enum FFmpegProbeParser {
                 || title.contains("hearing")
                 || line.contains("caption")
         }
+        func isForced(_ stream: FFmpegSubtitleStream) -> Bool {
+            let title = (stream.title ?? "").lowercased()
+            return title.contains("forced")
+                || title == "force"
+                || title.hasPrefix("forced")
+                || title.contains("[force]")
+                || title.contains(".forced")
+        }
 
         var picked: [Int] = []
         var seen = Set<Int>()
@@ -227,7 +235,11 @@ enum FFmpegProbeParser {
             picked.append(stream.subtitleIndex)
         }
 
-        if let eng = text.first(where: { isEnglish($0) && !isSDH($0) }) {
+        // Full English dialogue before Forced — Forced-first packages look blank until the user
+        // manually picks SDH/#2.
+        if let eng = text.first(where: { isEnglish($0) && !isForced($0) && !isSDH($0) }) {
+            append(eng)
+        } else if let eng = text.first(where: { isEnglish($0) && !isForced($0) }) {
             append(eng)
         } else if let eng = text.first(where: isEnglish) {
             append(eng)

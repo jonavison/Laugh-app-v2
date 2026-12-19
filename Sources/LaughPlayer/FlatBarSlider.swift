@@ -126,6 +126,8 @@ final class FlatBarSliderCell: NSSliderCell {
     private var isDraggingKnob = false
     /// Fires true when a click/drag begins on the slider and false when the mouse is released.
     var onTrackingChanged: ((Bool) -> Void)?
+    /// Live value while dragging (seek bar keeps `isContinuous = false` so seek waits for mouse-up).
+    var onScrubValueChanged: ((Double) -> Void)?
 
     var usesSemanticTrack: Bool { semanticTrack != nil }
 
@@ -334,12 +336,20 @@ final class FlatBarSliderCell: NSSliderCell {
         isDraggingKnob = true
         controlView.needsDisplay = true
         onTrackingChanged?(true)
-        return super.startTracking(at: startPoint, in: controlView)
+        let started = super.startTracking(at: startPoint, in: controlView)
+        if started, let slider = controlView as? NSSlider {
+            onScrubValueChanged?(slider.doubleValue)
+        }
+        return started
     }
 
     override func continueTracking(last lastPoint: NSPoint, current currentPoint: NSPoint, in controlView: NSView) -> Bool {
+        let cont = super.continueTracking(last: lastPoint, current: currentPoint, in: controlView)
         controlView.needsDisplay = true
-        return super.continueTracking(last: lastPoint, current: currentPoint, in: controlView)
+        if cont, let slider = controlView as? NSSlider {
+            onScrubValueChanged?(slider.doubleValue)
+        }
+        return cont
     }
 
     override func stopTracking(last lastPoint: NSPoint, current stopPoint: NSPoint, in controlView: NSView, mouseIsUp flag: Bool) {
@@ -389,6 +399,7 @@ final class FlatBarSliderCell: NSSliderCell {
 
 extension NSSlider {
     private static var parameterResetValueKey: UInt8 = 0
+    private static let doubleClickResetToolTip = "Double-click the knob to reset"
 
     /// Identity / default for this param. Double-click the knob to restore (edit sliders).
     var parameterResetValue: Double? {
@@ -412,11 +423,32 @@ extension NSSlider {
         }
     }
 
+    /// Snapshot the current value as the double-click reset target.
+    /// Call before loading persisted / session state so construction defaults stick.
+    func captureParameterResetValue() {
+        parameterResetValue = doubleValue
+    }
+
+    /// Installs double-click reset for knobbed param sliders.
+    /// Explicit `resetValue` wins; otherwise keeps an existing capture; otherwise uses `doubleValue`.
+    func installDoubleClickReset(resetValue: Double? = nil) {
+        if let resetValue {
+            parameterResetValue = resetValue
+        } else if parameterResetValue == nil {
+            parameterResetValue = doubleValue
+        }
+        if toolTip == nil || toolTip?.isEmpty == true {
+            toolTip = Self.doubleClickResetToolTip
+        }
+    }
+
     /// Replaces the cell with a flat bar style. Pass `showsKnob: true` for settings param sliders.
+    /// Knobbed sliders auto-install double-click → reset (see `installDoubleClickReset`).
     func useFlatBarAppearance(
         trackHeight: CGFloat = 3,
         filledColor: NSColor = LaughTheme.playbackAccent,
-        showsKnob: Bool = false
+        showsKnob: Bool = false,
+        resetValue: Double? = nil
     ) {
         let existingSemantic = flatBarCell?.semanticTrack
         let flat = FlatBarSliderCell()
@@ -434,6 +466,9 @@ extension NSSlider {
         flat.isBordered = false
         cell = flat
         sliderType = .linear
+        if showsKnob {
+            installDoubleClickReset(resetValue: resetValue)
+        }
     }
 
     /// Color-axis track (temperature, tint, hue, …). Full gradient; knob position only.
@@ -445,6 +480,7 @@ extension NSSlider {
         flat.trackHeight = trackHeight
         flat.semanticTrack = style
         flat.showsKnob = true
+        installDoubleClickReset()
         needsDisplay = true
     }
 

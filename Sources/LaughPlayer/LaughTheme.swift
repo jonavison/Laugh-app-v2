@@ -229,7 +229,8 @@ enum LaughTheme {
         return base.usingColorSpace(.deviceRGB) ?? base
     }
 
-    /// Translucent wash used by the edit column.
+    /// Soft wash for image-studio floating chrome composited over the studio floor.
+    /// Prefer `librarySidebarBackground` for the right settings column (opaque, matches title bar).
     static func imageStudioPanelWash(
         appearance: NSAppearance = NSApp.effectiveAppearance
     ) -> NSColor {
@@ -343,6 +344,7 @@ enum LaughTheme {
                         flat.filledColor = color
                     }
                     flat.showsKnob = true
+                    slider.installDoubleClickReset()
                     slider.needsDisplay = true
                 } else {
                     slider.useFlatBarAppearance(trackHeight: 3, filledColor: color, showsKnob: true)

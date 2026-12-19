@@ -71,6 +71,7 @@ final class SubtitlesSettingsControls {
         }
 
         let trackH = SubtitleAppearanceStyle.settingsSliderTrackHeight
+        // Construction values are defaults; useFlatBarAppearance captures them for double-click reset.
         delaySlider.useFlatBarAppearance(trackHeight: trackH, filledColor: LaughTheme.accent, showsKnob: true)
         positionSlider.useFlatBarAppearance(trackHeight: trackH, filledColor: LaughTheme.accent, showsKnob: true)
         scaleSlider.useFlatBarAppearance(trackHeight: trackH, filledColor: LaughTheme.accent, showsKnob: true)

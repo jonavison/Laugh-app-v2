@@ -10,6 +10,11 @@ final class ImageInfoSidebarView: NSView {
 
     var onTabChange: ((Tab) -> Void)?
 
+    /// Matches the right Edits / Presets header, which grows with `HoverTextButton.uiScale`.
+    func applyTabUIScale(_ scale: CGFloat) {
+        tabBar.uiScale = scale
+    }
+
     private let fillView = ImmersivePanelFillView()
     private let tabBar = ImageStudioRailTabBar()
     private let infoScrollView = NSScrollView()
@@ -82,6 +87,7 @@ final class ImageInfoSidebarView: NSView {
 
             tabBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             tabBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            // Must match `imageSettingsTabsTopConstraint` in image mode (PlayerViewController).
             tabBar.topAnchor.constraint(equalTo: topAnchor, constant: 12),
 
             infoScrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
@@ -297,6 +303,7 @@ final class ImageInfoSidebarView: NSView {
 }
 
 // MARK: - Info / Edits / Batch tabs
+// Same underline + icon language as the right Edits / Presets header (no pill track).
 
 final class ImageStudioRailTabBar: NSView {
     var onChange: ((ImageInfoSidebarView.Tab) -> Void)?
@@ -304,20 +311,17 @@ final class ImageStudioRailTabBar: NSView {
 
     private let tabs: [ImageInfoSidebarView.Tab] = [.info, .edits, .batch]
     private let titles = ["Info", "Edits", "Batch"]
-    private let track = NSView()
-    /// One sliding pill — follows hover preview, settles on the selected tab.
-    private let selectionPill = NSView()
+    private let symbols = ["info.circle", "list.bullet.rectangle", "square.stack"]
     private let stack = NSStackView()
-    private var buttons: [ImageStudioRailTabButton] = []
-    private var pillLeading: NSLayoutConstraint?
-    private var pillWidth: NSLayoutConstraint?
-    private var hoveredTab: ImageInfoSidebarView.Tab?
-    private let inset: CGFloat = 4
-    private let pillCorner: CGFloat = 9
+    private var items: [ImageStudioRailTabItemView] = []
 
-    /// Pill target: hover preview wins so the active chrome slides with the cursor.
-    private var highlightedTab: ImageInfoSidebarView.Tab {
-        hoveredTab ?? selectedTab
+    /// Same viewport scale as `HoverTextButton.uiScale` on the right rail.
+    var uiScale: CGFloat = 1 {
+        didSet {
+            guard abs(oldValue - uiScale) > 0.01 else { return }
+            items.forEach { $0.uiScale = uiScale }
+            refreshChrome()
+        }
     }
 
     override init(frame frameRect: NSRect) {
@@ -325,58 +329,36 @@ final class ImageStudioRailTabBar: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
 
-        track.translatesAutoresizingMaskIntoConstraints = false
-        track.wantsLayer = true
-        track.layer?.cornerRadius = 12
-        track.layer?.cornerCurve = .continuous
-        track.layer?.masksToBounds = true
-        addSubview(track)
-
-        selectionPill.translatesAutoresizingMaskIntoConstraints = false
-        selectionPill.wantsLayer = true
-        selectionPill.layer?.cornerRadius = pillCorner
-        selectionPill.layer?.cornerCurve = .continuous
-        selectionPill.layer?.masksToBounds = true
-        track.addSubview(selectionPill)
-
         stack.orientation = .horizontal
-        stack.alignment = .height
+        stack.alignment = .centerY
         stack.distribution = .fillEqually
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
-        track.addSubview(stack)
+        addSubview(stack)
 
         for (index, tab) in tabs.enumerated() {
-            let button = ImageStudioRailTabButton(title: titles[index], tab: tab)
-            button.onHoverChange = { [weak self] tab, hovering in
-                self?.handleTabHover(tab, hovering: hovering)
+            let item = ImageStudioRailTabItemView(
+                title: titles[index],
+                symbolName: symbols[index],
+                tab: tab,
+                showsSeparator: index < tabs.count - 1
+            )
+            item.onHoverChange = { [weak self] in
+                self?.refreshChrome()
             }
-            button.onPress = { [weak self] tab in
+            item.onPress = { [weak self] tab in
                 self?.select(tab, emit: true)
             }
-            buttons.append(button)
-            stack.addArrangedSubview(button)
+            items.append(item)
+            stack.addArrangedSubview(item)
         }
 
-        let leading = selectionPill.leadingAnchor.constraint(equalTo: track.leadingAnchor, constant: inset)
-        let width = selectionPill.widthAnchor.constraint(equalToConstant: 80)
-        pillLeading = leading
-        pillWidth = width
-
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 40),
-            track.leadingAnchor.constraint(equalTo: leadingAnchor),
-            track.trailingAnchor.constraint(equalTo: trailingAnchor),
-            track.topAnchor.constraint(equalTo: topAnchor),
-            track.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: track.leadingAnchor, constant: inset),
-            stack.trailingAnchor.constraint(equalTo: track.trailingAnchor, constant: -inset),
-            stack.topAnchor.constraint(equalTo: track.topAnchor, constant: inset),
-            stack.bottomAnchor.constraint(equalTo: track.bottomAnchor, constant: -inset),
-            leading,
-            width,
-            selectionPill.topAnchor.constraint(equalTo: track.topAnchor, constant: inset),
-            selectionPill.bottomAnchor.constraint(equalTo: track.bottomAnchor, constant: -inset)
+            heightAnchor.constraint(equalToConstant: 34),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
         refreshChrome()
     }
@@ -387,98 +369,79 @@ final class ImageStudioRailTabBar: NSView {
 
     func select(_ tab: ImageInfoSidebarView.Tab, emit: Bool) {
         selectedTab = tab
-        hoveredTab = nil
         refreshChrome()
-        refreshPill(animated: true)
         if emit {
             onChange?(tab)
         }
     }
 
     func refreshChrome() {
-        let appearance = effectiveAppearance
-        track.layer?.backgroundColor = LaughTheme.chromeHoverFill(appearance: appearance).cgColor
-        selectionPill.layer?.backgroundColor = LaughTheme.chromeActiveFill(appearance: appearance).cgColor
-        refreshTitles(appearance: appearance)
-    }
-
-    override func layout() {
-        super.layout()
-        refreshPill(animated: false)
+        for item in items {
+            let isActive = item.tab == selectedTab
+            let color: NSColor
+            if isActive {
+                color = LaughTheme.settingsTabActive
+            } else if item.isHovered {
+                color = LaughTheme.settingsTabHover
+            } else {
+                color = LaughTheme.settingsTabIdle
+            }
+            item.applyChrome(color: color, isActive: isActive)
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         refreshChrome()
     }
-
-    private func handleTabHover(_ tab: ImageInfoSidebarView.Tab, hovering: Bool) {
-        if hovering {
-            hoveredTab = tab
-        } else if hoveredTab == tab {
-            hoveredTab = nil
-        }
-        refreshTitles(appearance: effectiveAppearance)
-        refreshPill(animated: true)
-    }
-
-    private func refreshTitles(appearance: NSAppearance) {
-        let active = highlightedTab
-        for button in buttons {
-            button.applyChrome(emphasized: button.tab == active, appearance: appearance)
-        }
-    }
-
-    private func refreshPill(animated: Bool) {
-        guard let index = tabs.firstIndex(of: highlightedTab) else { return }
-        let count = CGFloat(tabs.count)
-        guard count > 0, stack.bounds.width > 1 else { return }
-        let cellWidth = stack.bounds.width / count
-        let minX = stack.frame.minX + CGFloat(index) * cellWidth
-        let apply = {
-            self.pillLeading?.constant = minX
-            self.pillWidth?.constant = cellWidth
-        }
-        if animated {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.2
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                context.allowsImplicitAnimation = true
-                apply()
-                self.layoutSubtreeIfNeeded()
-            }
-        } else {
-            apply()
-        }
-    }
 }
 
-/// Hit target + label only — chrome lives on the bar’s sliding pill.
-private final class ImageStudioRailTabButton: NSView {
+/// One Info / Edits / Batch header cell — icon + label + active underline (matches right rail).
+private final class ImageStudioRailTabItemView: NSView {
+    private static let activeUnderlineGap: CGFloat = 6
+
     let tab: ImageInfoSidebarView.Tab
-    var onHoverChange: ((ImageInfoSidebarView.Tab, Bool) -> Void)?
+    var onHoverChange: (() -> Void)?
     var onPress: ((ImageInfoSidebarView.Tab) -> Void)?
 
-    private let label = NSTextField(labelWithString: "")
-    private var trackingAreaRef: NSTrackingArea?
-    private var isHovered = false {
+    private(set) var isHovered = false {
         didSet {
             guard oldValue != isHovered else { return }
-            onHoverChange?(tab, isHovered)
+            onHoverChange?()
         }
     }
-    private var mouseDownInside = false
 
-    init(title: String, tab: ImageInfoSidebarView.Tab) {
+    private let iconView = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+    private let contentRow = NSStackView()
+    private let activeUnderline = NSView()
+    private var trackingAreaRef: NSTrackingArea?
+    private var mouseDownInside = false
+    private let symbolName: String
+    private var iconSideConstraints: [NSLayoutConstraint] = []
+
+    /// Same type size as `HoverTextButton` (`12 * uiScale`, icon `11 * uiScale`).
+    var uiScale: CGFloat = 1 {
+        didSet {
+            guard abs(oldValue - uiScale) > 0.01 else { return }
+            applyScale()
+        }
+    }
+
+    init(title: String, symbolName: String, tab: ImageInfoSidebarView.Tab, showsSeparator: Bool) {
         self.tab = tab
+        self.symbolName = symbolName
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.backgroundColor = NSColor.clear.cgColor
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.contentTintColor = .secondaryLabelColor
 
         label.stringValue = title
         label.alignment = .center
-        label.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        label.font = .systemFont(ofSize: 12, weight: .medium)
         label.textColor = .secondaryLabelColor
         label.drawsBackground = false
         label.isBezeled = false
@@ -486,25 +449,95 @@ private final class ImageStudioRailTabButton: NSView {
         label.isSelectable = false
         label.lineBreakMode = .byClipping
         label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
 
-        NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 2),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -2)
+        contentRow.orientation = .horizontal
+        contentRow.alignment = .centerY
+        contentRow.spacing = 4
+        contentRow.translatesAutoresizingMaskIntoConstraints = false
+        contentRow.addArrangedSubview(iconView)
+        contentRow.addArrangedSubview(label)
+        addSubview(contentRow)
+
+        activeUnderline.translatesAutoresizingMaskIntoConstraints = false
+        activeUnderline.wantsLayer = true
+        activeUnderline.isHidden = true
+        addSubview(activeUnderline)
+        applyActiveUnderlineColor()
+
+        let iconSide = iconView.widthAnchor.constraint(equalToConstant: 14)
+        iconSideConstraints = [
+            iconSide,
+            iconView.heightAnchor.constraint(equalToConstant: 14)
+        ]
+        NSLayoutConstraint.activate(iconSideConstraints + [
+            contentRow.centerXAnchor.constraint(equalTo: centerXAnchor),
+            contentRow.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            contentRow.bottomAnchor.constraint(
+                equalTo: activeUnderline.topAnchor,
+                constant: -Self.activeUnderlineGap
+            ),
+            contentRow.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 4),
+            contentRow.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
+            activeUnderline.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            activeUnderline.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            activeUnderline.bottomAnchor.constraint(equalTo: bottomAnchor),
+            activeUnderline.heightAnchor.constraint(equalToConstant: 2)
         ])
+
+        if showsSeparator {
+            let separator = NSBox()
+            separator.boxType = .separator
+            separator.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(separator, positioned: .below, relativeTo: contentRow)
+            NSLayoutConstraint.activate([
+                separator.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+                separator.centerYAnchor.constraint(equalTo: centerYAnchor),
+                separator.widthAnchor.constraint(equalToConstant: 1),
+                separator.heightAnchor.constraint(equalToConstant: 14)
+            ])
+        }
+
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel(title)
+        applyChrome(color: LaughTheme.settingsTabIdle, isActive: false)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private func applyScale() {
+        label.font = .systemFont(ofSize: 12 * uiScale, weight: .medium)
+        let side = 14 * uiScale
+        iconSideConstraints.forEach { $0.constant = side }
+        applyChrome(color: label.textColor ?? LaughTheme.settingsTabIdle, isActive: !activeUnderline.isHidden)
+    }
+
+    func applyChrome(color: NSColor, isActive: Bool) {
+        label.textColor = color
+        iconView.contentTintColor = color
+        if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: label.stringValue) {
+            let config = NSImage.SymbolConfiguration(pointSize: 11 * uiScale, weight: .medium)
+            iconView.image = symbol.withSymbolConfiguration(config)
+            iconView.image?.isTemplate = true
+        }
+        activeUnderline.isHidden = !isActive
+        applyActiveUnderlineColor()
+    }
+
+    private func applyActiveUnderlineColor() {
+        activeUnderline.layer?.backgroundColor =
+            NSColor.secondaryLabelColor.withAlphaComponent(0.55).cgColor
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyActiveUnderlineColor()
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
-        frame.contains(point) ? self : nil
+        bounds.contains(point) ? self : nil
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -522,15 +555,6 @@ private final class ImageStudioRailTabButton: NSView {
         mouseDownInside = false
         guard inside else { return }
         onPress?(tab)
-    }
-
-    func applyChrome(emphasized: Bool, appearance: NSAppearance) {
-        var color = NSColor.labelColor
-        appearance.performAsCurrentDrawingAppearance {
-            color = emphasized ? NSColor.labelColor : NSColor.secondaryLabelColor
-        }
-        label.textColor = color
-        label.font = NSFont.systemFont(ofSize: 13, weight: emphasized ? .semibold : .medium)
     }
 
     override func updateTrackingAreas() {
